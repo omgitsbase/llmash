@@ -328,7 +328,7 @@ int main() {
             "0.00.339.910 E llama_model_load: error loading model: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'\r\n"
             "0.00.339.916 E llama_model_load_from_file_impl: failed to load model\r\n"
             "0.00.339.953 E common_fit_params: encountered an error while trying to fit params to free device memory: failed to load model\r\n";
-        check(explain_load_failure(fit_then_load, cfg).rfind("The runtime's llama.cpp does not know this model's tokenizer (qwen4)", 0) == 0,
+        check(explain_load_failure(fit_then_load, cfg).rfind("llama.cpp: unknown pre-tokenizer type: 'qwen4'. The model is newer than the runtime", 0) == 0,
               "a tokenizer the runtime lacks reads as a runtime older than the model, not as memory");
         check(explain_load_failure("llama_model_load: error loading model: missing tensor 'blk.0.foo'\n"
                                    "common_fit_params: encountered an error while trying to fit params to free device memory: failed to load model\n", cfg) ==

@@ -407,15 +407,11 @@ std::string explain_load_failure(const std::string & raw, const Config & cfg) {
     // a model newer than the runtime: an architecture or a tokenizer its llama.cpp has never heard of
     const bool new_arch = has("unknown model architecture");
     if (new_arch || has("unknown pre-tokenizer type")) {
-        const std::string key = new_arch ? "architecture: '" : "pre-tokenizer type: '";
-        std::string       what;
-        if (const size_t q = low.find(key); q != std::string::npos) {
-            const size_t a = q + key.size(), b = low.find('\'', a);
-            what = b != std::string::npos ? low.substr(a, b - a) : "";
-        }
-        return "The runtime's llama.cpp does not know this model's " + std::string(new_arch ? "architecture" : "tokenizer") +
-               (what.empty() ? "" : " (" + what + ")") +
-               ": the model is newer than the runtime in " + runtime_dir(cfg) + ". " +
+        // the server's own line first, word for word, then what to do about it
+        const size_t at  = low.find(new_arch ? "unknown model architecture" : "unknown pre-tokenizer type");
+        const size_t end = raw.find_first_of("\r\n", at);
+        return "llama.cpp: " + trim(raw.substr(at, end == std::string::npos ? std::string::npos : end - at)) +
+               ". The model is newer than the runtime in " + runtime_dir(cfg) + ". " +
                (own_runtime(cfg) ? "It needs a newer llmash runtime; nothing about the file is wrong."
                                  : "Run `llmash update -Runtime cuda` (or vulkan, or cpu) to replace it.") +
                " A newer llama-server can serve this model on its own: name its folder under runtime in local.json, keyed by the model's name.";
