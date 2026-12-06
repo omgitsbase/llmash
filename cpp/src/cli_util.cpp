@@ -453,9 +453,91 @@ std::pair<std::string, bool> run_with_timeout(const std::string & exe, const std
 
 // ------------------------------------------------------- GitHub's releases
 
+namespace {
+
+const char * const kPublicRepo = "omgitsbase/llmash";
+
+// the folder the running program is in (an install's root)
+fs::path program_dir() {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n == 0 || n == MAX_PATH) {
+        return {};
+    }
+    return fs::path(std::wstring(buf, n)).parent_path();
+#else
+    std::error_code ec;
+    const fs::path  self = fs::read_symlink("/proc/self/exe", ec);
+    return ec ? fs::path() : self.parent_path();
+#endif
+}
+
+} // namespace
+
 std::string repo_slug() {
     const std::string s = get_env("LLMASH_REPO");
-    return s.empty() ? "omgitsbase/llmash" : s;
+    if (!s.empty()) {
+        return s;
+    }
+    const fs::path dir = program_dir();
+    if (!dir.empty()) {
+        std::ifstream in(dir / "install.json", std::ios::binary);
+        if (in) {
+            std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF) {
+                text.erase(0, 3);   // a BOM PowerShell may have written
+            }
+            const json j = json::parse(text, nullptr, false);
+            if (j.is_object() && j.contains("repo") && j["repo"].is_string() && !j["repo"].get<std::string>().empty()) {
+                return j["repo"].get<std::string>();
+            }
+        }
+    }
+    return kPublicRepo;
+}
+
+std::string github_token(const std::string & slug) {
+    if (slug == kPublicRepo) {
+        return "";
+    }
+    for (const char * name : {"LLMASH_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"}) {
+        const std::string v = get_env(name);
+        if (!v.empty()) {
+            return v;
+        }
+    }
+    const auto r = run_with_timeout("gh", {"auth", "token"}, 5000);
+    return r.second ? r.first : "";
+}
+
+AssetReply release_asset_get(const std::string & url, const std::string & slug, int timeout_s) {
+    AssetReply out;
+    if (url.rfind("https://api.github.com/", 0) != 0) {
+        const HttpReply r = http_get(url, {"User-Agent: llmash"}, timeout_s);
+        out.status = r.error.empty() ? r.status : 0;
+        out.body   = r.body;
+        return out;
+    }
+    const std::string token = github_token(slug);
+    std::vector<std::string> headers = {"User-Agent: llmash", "Accept: application/octet-stream"};
+    if (!token.empty()) {
+        headers.push_back("Authorization: Bearer " + token);
+    }
+    // the API answers with a short-lived link to the file, which takes no login
+    const HttpReply r = http_get(url, headers, timeout_s, /*follow=*/ false);
+    if (!r.error.empty()) {
+        return out;
+    }
+    if (r.status >= 300 && r.status < 400 && !r.location.empty()) {
+        const HttpReply f = http_get(r.location, {"User-Agent: llmash"}, timeout_s);
+        out.status = f.error.empty() ? f.status : 0;
+        out.body   = f.body;
+        return out;
+    }
+    out.status = r.status;
+    out.body   = r.body;
+    return out;
 }
 
 std::string release_version(const std::string & tag) {
@@ -473,15 +555,22 @@ std::string release_version(const std::string & tag) {
     return v;
 }
 
-static bool read_release(const std::string & url, const std::string & missing, Release & out, std::string & err) {
-    const HttpReply r = http_get(url, {"Accept: application/vnd.github+json", "User-Agent: llmash"}, 15);
+static bool read_release(const std::string & url, const std::string & slug, const std::string & missing, Release & out,
+                         std::string & err) {
+    const std::string token = github_token(slug);
+    std::vector<std::string> headers = {"Accept: application/vnd.github+json", "User-Agent: llmash"};
+    if (!token.empty()) {
+        headers.push_back("Authorization: Bearer " + token);
+    }
+    const HttpReply r = http_get(url, headers, 15);
     if (!r.error.empty()) {
         err = r.error;
         return false;
     }
     switch (r.status) {
         case 200: break;
-        case 404: err = missing; return false;
+        case 404: err = token.empty() && slug != kPublicRepo ? missing + " (or it is private: sign in with gh auth login)" : missing;
+                  return false;
         case 403: err = "GitHub is rate limiting this address; try again later"; return false;
         default:  err = "GitHub answered " + std::to_string(r.status); return false;
     }
@@ -496,20 +585,21 @@ static bool read_release(const std::string & url, const std::string & missing, R
     out.assets.clear();
     if (j.contains("assets") && j["assets"].is_array()) {
         for (const auto & a : j["assets"]) {
+            // a private channel's assets download by their API address (release_asset_get)
             out.assets.emplace_back(a.value("name", std::string()),
-                                    a.value("browser_download_url", std::string()));
+                                    a.value(token.empty() ? "browser_download_url" : "url", std::string()));
         }
     }
     return true;
 }
 
 bool latest_release(const std::string & slug, Release & out, std::string & err) {
-    return read_release("https://api.github.com/repos/" + slug + "/releases/latest", slug + " has no releases yet",
+    return read_release("https://api.github.com/repos/" + slug + "/releases/latest", slug, slug + " has no releases yet",
                         out, err);
 }
 
 bool release_by_tag(const std::string & slug, const std::string & tag, Release & out, std::string & err) {
-    return read_release("https://api.github.com/repos/" + slug + "/releases/tags/" + tag,
+    return read_release("https://api.github.com/repos/" + slug + "/releases/tags/" + tag, slug,
                         slug + " has no " + tag + " build", out, err);
 }
 

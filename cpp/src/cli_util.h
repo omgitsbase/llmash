@@ -68,7 +68,18 @@ std::pair<std::string, bool> run_with_timeout(const std::string & exe, const std
 
 // ------------------------------------------------------- GitHub's releases
 
+// LLMASH_REPO, else the repo the installer recorded (install.json beside the program), else the public one
 std::string repo_slug();
+// a GitHub token for a private channel (slug other than the public repo): LLMASH_GITHUB_TOKEN, GH_TOKEN, GITHUB_TOKEN, else
+// `gh auth token`; empty for the public repo or when there is none
+std::string github_token(const std::string & slug);
+// a release asset's body by the address Release keeps: an API address (a private channel) with the login, then its
+// redirect without it
+struct AssetReply {
+    int         status = 0;
+    std::string body;
+};
+AssetReply release_asset_get(const std::string & url, const std::string & slug, int timeout_s);
 
 struct Release {
     std::string tag;

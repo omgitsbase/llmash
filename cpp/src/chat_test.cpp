@@ -439,6 +439,29 @@ void test_request_shaping() {
     }
 
     {
+        // Claude Code's tool results with a reminder beside them: the results first, the reminder in a turn after
+        json b = json::parse("{\"messages\":["
+                             "{\"role\":\"user\",\"content\":\"go\"},"
+                             "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"t\",\"signature\":\"\"},"
+                             "{\"type\":\"tool_use\",\"id\":\"a\",\"name\":\"Read\",\"input\":{}}]},"
+                             "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<system-reminder>r</system-reminder>\"},"
+                             "{\"type\":\"tool_result\",\"tool_use_id\":\"a\",\"content\":\"x\"}]},"
+                             "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"b\",\"content\":\"y\"}]}]}");
+        anthropic_tool_results_first(b);
+        eq("a turn with tool results and text splits, results first", b["messages"].dump(),
+           "[{\"content\":\"go\",\"role\":\"user\"},"
+           "{\"content\":[{\"signature\":\"\",\"thinking\":\"t\",\"type\":\"thinking\"},"
+           "{\"id\":\"a\",\"input\":{},\"name\":\"Read\",\"type\":\"tool_use\"}],\"role\":\"assistant\"},"
+           "{\"content\":[{\"content\":\"x\",\"tool_use_id\":\"a\",\"type\":\"tool_result\"}],\"role\":\"user\"},"
+           "{\"content\":[{\"text\":\"<system-reminder>r</system-reminder>\",\"type\":\"text\"}],\"role\":\"user\"},"
+           "{\"content\":[{\"content\":\"y\",\"tool_use_id\":\"b\",\"type\":\"tool_result\"}],\"role\":\"user\"}]");
+        json plain = json::parse("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}");
+        const std::string before = plain.dump();
+        anthropic_tool_results_first(plain);
+        eq("a turn without tool results is left as it was", plain.dump(), before);
+    }
+
+    {
         json none = json::parse("{\"max_tokens\":2112,\"messages\":[]}");
         anthropic_default_thinking(none);
         eq("a Messages request that asks for no thinking runs without it", none["chat_template_kwargs"].dump(),

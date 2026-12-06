@@ -21,7 +21,9 @@ ProcessResult run_hidden(const std::vector<std::string> & argv, const std::strin
                           bool wait);
 
 // The same, with each line of output handed over as it arrives; returns the
-// exit code, or -1 if the program could not be started.
-int run_streaming(const std::vector<std::string> & argv, const std::function<void(const std::string &)> & on_line);
+// exit code, or -1 if the program could not be started. With interrupted, a
+// Ctrl+C stops the program instead of llmash, and *interrupted says it did.
+int run_streaming(const std::vector<std::string> & argv, const std::function<void(const std::string &)> & on_line,
+                  bool * interrupted = nullptr);
 
 } // namespace llmash

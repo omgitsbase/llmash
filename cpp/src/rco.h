@@ -32,6 +32,8 @@ public:
     size_t       type_size(int type) const;
     size_t       row_size(int type, int64_t n_per_row) const;
     const char * name(int type) const;
+    // Whether this ggml has `type` and calls it `want`. Safe for types past its own count, unlike name().
+    bool         has_type(int type, const char * want) const;
     bool         quantized(int type) const;
 
     bool is_gpu(int type, int64_t n_per_row, bool has_imatrix) const;
@@ -52,6 +54,7 @@ private:
     void * row_        = nullptr;
     void * blck_       = nullptr;
     void * tsize_      = nullptr;
+    void * tname_      = nullptr;
     void * cuda_       = nullptr;
     void * cuda_quant_ = nullptr;
     void * cuda_takes_ = nullptr;

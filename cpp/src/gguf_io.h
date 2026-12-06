@@ -49,6 +49,8 @@ Layout layout_from(const std::string & head);
 bool append_part(Layout & l, const std::string & head);
 
 int64_t write_header(const std::string & path, const Layout & l, std::string & err);
+// The header as written, tensor offsets laid out in order and padded to the alignment.
+std::string header_bytes(const Layout & l);
 bool    patch_entry(std::ostream & out, const Layout & l, size_t tensor, uint32_t type, int64_t offset);
 
 } // namespace ggufio

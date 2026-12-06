@@ -37,7 +37,7 @@ struct Handle {
 
 } // namespace
 
-HttpReply http_get(const std::string & url, const std::vector<std::string> & headers, int timeout_s) {
+HttpReply http_get(const std::string & url, const std::vector<std::string> & headers, int timeout_s, bool follow) {
     HttpReply out;
     Handle    session{WinHttpOpen(L"llmash", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                                   WINHTTP_NO_PROXY_BYPASS, 0)};
@@ -75,6 +75,11 @@ HttpReply http_get(const std::string & url, const std::vector<std::string> & hea
         return out;
     }
 
+    if (!follow) {
+        DWORD never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(request.h, WINHTTP_OPTION_REDIRECT_POLICY, &never, sizeof(never));
+    }
+
     std::wstring all;
     for (const std::string & h : headers) {
         all += widen(h) + L"\r\n";
@@ -90,6 +95,21 @@ HttpReply http_get(const std::string & url, const std::vector<std::string> & hea
     WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
     out.status = static_cast<int>(status);
+    if (!follow && status >= 300 && status < 400) {
+        DWORD len = 0;
+        WinHttpQueryHeaders(request.h, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, WINHTTP_NO_OUTPUT_BUFFER, &len,
+                            WINHTTP_NO_HEADER_INDEX);
+        if (len > 0) {
+            std::wstring loc(len / sizeof(wchar_t) + 1, L'\0');
+            if (WinHttpQueryHeaders(request.h, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, loc.data(), &len,
+                                    WINHTTP_NO_HEADER_INDEX)) {
+                loc.resize(len / sizeof(wchar_t));
+                for (const wchar_t c : loc) {
+                    out.location += static_cast<char>(c);   // (a URL: ASCII)
+                }
+            }
+        }
+    }
 
     for (;;) {
         DWORD avail = 0;
@@ -120,7 +140,7 @@ size_t collect(char * p, size_t size, size_t n, void * userdata) {
 
 } // namespace
 
-HttpReply http_get(const std::string & url, const std::vector<std::string> & headers, int timeout_s) {
+HttpReply http_get(const std::string & url, const std::vector<std::string> & headers, int timeout_s, bool follow) {
     HttpReply out;
     CURL *    curl = curl_easy_init();
     if (curl == nullptr) {
@@ -134,7 +154,7 @@ HttpReply http_get(const std::string & url, const std::vector<std::string> & hea
     }
 
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, follow ? 1L : 0L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "llmash");
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, static_cast<long>(timeout_s > 0 ? timeout_s : 30));
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect);
@@ -150,6 +170,10 @@ HttpReply http_get(const std::string & url, const std::vector<std::string> & hea
         long code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         out.status = static_cast<int>(code);
+        char * loc = nullptr;
+        if (!follow && curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &loc) == CURLE_OK && loc != nullptr) {
+            out.location = loc;
+        }
     }
 
     if (list != nullptr) {

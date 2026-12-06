@@ -5,6 +5,7 @@
 #include "classify.h"
 #include "draft.h"
 #include "log.h"
+#include "mlx4.h"
 #include "platform.h"
 #include "runtime_host.h"
 
@@ -45,6 +46,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <ctime>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -402,13 +404,17 @@ std::string explain_load_failure(const std::string & raw, const Config & cfg) {
         return "llama-server refused an argument: " + trim(raw.substr(at, end == std::string::npos ? std::string::npos : end - at));
     }
 
-    if (has("unknown model architecture")) {
-        std::string arch;
-        if (const size_t q = low.find("architecture: '"); q != std::string::npos) {
-            const size_t a = q + 15, b = low.find('\'', a);
-            arch = b != std::string::npos ? low.substr(a, b - a) : "";
+    // a model newer than the runtime: an architecture or a tokenizer its llama.cpp has never heard of
+    const bool new_arch = has("unknown model architecture");
+    if (new_arch || has("unknown pre-tokenizer type")) {
+        const std::string key = new_arch ? "architecture: '" : "pre-tokenizer type: '";
+        std::string       what;
+        if (const size_t q = low.find(key); q != std::string::npos) {
+            const size_t a = q + key.size(), b = low.find('\'', a);
+            what = b != std::string::npos ? low.substr(a, b - a) : "";
         }
-        return "The runtime's llama.cpp does not know this model's architecture" + (arch.empty() ? "" : " (" + arch + ")") +
+        return "The runtime's llama.cpp does not know this model's " + std::string(new_arch ? "architecture" : "tokenizer") +
+               (what.empty() ? "" : " (" + what + ")") +
                ": the model is newer than the runtime in " + runtime_dir(cfg) + ". " +
                (own_runtime(cfg) ? "It needs a newer llmash runtime; nothing about the file is wrong."
                                  : "Run `llmash update -Runtime cuda` (or vulkan, or cpu) to replace it.") +
@@ -427,11 +433,18 @@ std::string explain_load_failure(const std::string & raw, const Config & cfg) {
         return "Not enough VRAM to load this model at the requested context size. Lower the context window, or "
                "unload whatever else is resident.";
     }
-    if (has("failed to fit") || has("common_fit_params")) {
-        return "llama.cpp couldn't fit this model in the available memory. Lower the context window and try again.";
-    }
     if (has("no such file") || has("failed to open")) {
         return "The model file is missing from disk.";
+    }
+    // any other file llama.cpp could not read; the fit step runs first and reports that same failure as "failed to
+    // load model", which is not a memory problem
+    if (const size_t at = low.find("error loading model: "); at != std::string::npos) {
+        const size_t end = raw.find_first_of("\r\n", at);
+        return "llama.cpp could not load this model: " +
+               trim(raw.substr(at + 21, end == std::string::npos ? std::string::npos : end - at - 21));
+    }
+    if (has("failed to fit") || has("common_fit_params")) {
+        return "llama.cpp couldn't fit this model in the available memory. Lower the context window and try again.";
     }
     // a failed CUDA call: its own lines name the error and the function, where the abort after them names only the
     // file the check sits in
@@ -543,6 +556,18 @@ bool gpus_all_blackwell() {
         std::string out;
         return run_capture({"nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"}, 8000, out) &&
                all_blackwell(out);
+    }();
+    return all;
+}
+
+bool gpus_all_ampere() {
+    static const bool all = [] {
+        if (const char * e = std::getenv("LLMASH_A4T"); e != nullptr && *e != '\0') {
+            return std::string(e) != "0";
+        }
+        std::string out;
+        return run_capture({"nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"}, 8000, out) &&
+               mlx4::all_ampere(out);
     }();
     return all;
 }
@@ -882,6 +907,14 @@ std::vector<std::string> drop_overridden(const std::vector<std::string> & tuned,
     return out;
 }
 
+// the llmash runtime's build number, from the RUNTIME.txt beside llama-server; 0 for any other runtime
+static int runtime_build_of(const std::string & llama_bin) {
+    std::ifstream     in(fs::path(llama_bin).parent_path() / "RUNTIME.txt");
+    const std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const size_t      i = s.find("build ");
+    return i == std::string::npos ? 0 : std::atoi(s.c_str() + i + 6);
+}
+
 std::vector<std::string> Instance::args() {
     // Another llama-server named for this model gets only the flags every build takes. One that is gone (a folder
     // an older setup made and a reinstall removed) leaves the model on the main runtime rather than unloadable.
@@ -916,10 +949,19 @@ std::vector<std::string> Instance::args() {
     // summary call) runs beside the conversation instead of pushing it out to be computed again. Each keeps its own
     // window of the cache and reads only that, so replies are what one slot gives
     const bool side_slot = parallel == 1 && !plain_args_ && side_slot_enabled();
-    a.insert(a.end(), {"-c", std::to_string(ctx * parallel), "--jinja", "--no-webui", "-fa", "on", "--parallel",
-                       std::to_string(side_slot ? 2 : parallel)});
-    if (side_slot) {
-        a.push_back("-kvu");
+    if (slots > 1 && !plain_args_) {
+        // the slots share one cache, each conversation in its own window of it, up to the context
+        a.insert(a.end(), {"-c", std::to_string(std::max(pool, ctx)), "--jinja", "--no-webui", "-fa", "on", "--parallel",
+                           std::to_string(slots), "-kvu"});
+        if (pool > ctx && model.ctx_train > 0 && ctx < model.ctx_train && runtime_build_of(cfg_->llama_bin) >= 784) {
+            a.insert(a.end(), {"--kv-unified-per-slot", std::to_string(ctx)});
+        }
+    } else {
+        a.insert(a.end(), {"-c", std::to_string(ctx * parallel), "--jinja", "--no-webui", "-fa", "on", "--parallel",
+                           std::to_string(side_slot ? 2 : parallel)});
+        if (side_slot) {
+            a.push_back("-kvu");
+        }
     }
     // auto is the runtime's own default: FP8 for a model that carries its cache's scales (as vLLM does), else f16
     if (lower(kv) != "auto") {
@@ -982,9 +1024,11 @@ std::vector<std::string> Instance::args() {
     // removes the refusal direction from the residual stream. It is weightless at inference and does not change
     // speculation. LLMASH_NO_ABLATE=1 turns it off for a session.
     if (env_int("LLMASH_NO_ABLATE", 0) == 0) {
-        const std::string ablation = ablation_path(model.path, *cfg_);
+        // its own vector, else one fitted on another build of the same model (find_ablation checks they match)
+        std::string       borrowed;
+        const std::string ablation = find_ablation(model.path, *cfg_, &borrowed);
         // a vector launch_extra already names is the one this model was set up with; a second would ablate twice
-        if (file_exists(ablation) && !named_vector) {
+        if (!ablation.empty() && file_exists(ablation) && !named_vector) {
             // only a runtime that projects applies it: llmash's carries llama-ablate beside its server since the
             // release that brought abliteration, and an upstream build would add the vector to the stream instead
             // of removing it, which damages every answer
@@ -994,11 +1038,15 @@ std::vector<std::string> Instance::args() {
             }
             if (file_exists((fs::path(a[0]).parent_path() / ablate_exe).string())) {
                 a.insert(a.end(), {"--control-vector", ablation});
+                if (!borrowed.empty()) {
+                    log_line(model.name + ": ablated with the vector fitted on " + fs::path(borrowed).filename().string() +
+                             ", another build of the same model");
+                }
             } else {
                 log_line(model.name + ": its ablation vector is not applied; " + a[0] +
                          " cannot apply one (no llama-ablate beside it) and would add it instead of removing it");
             }
-        } else if (lower(model.name).find("ablated") != std::string::npos && !named_vector && !file_exists(ablation)) {
+        } else if (lower(model.name).find("ablated") != std::string::npos && !named_vector && ablation.empty()) {
             // named for an ablation that is not there (a launch_extra vector counts): it loads as the plain model,
             // which nothing else would say
             log_line(model.name + ": named ablated, but no ablation vector was found for it, so it loads unablated; `llmash ablate " +
@@ -1031,6 +1079,17 @@ std::vector<std::string> Instance::args() {
         return a;
     }
 
+    const SpecChoice sc = choose_spec(model, *cfg_);
+    a.insert(a.end(), sc.args.begin(), sc.args.end());
+    spec_note = sc.note;
+    return a;
+}
+
+SpecChoice choose_spec(const Model & model, const Config & cfg) {
+    SpecChoice               out;
+    std::vector<std::string> a;
+    std::string              spec_note;
+    const Config *           cfg_ = &cfg;
     // A model's own head is trained with its weights and wins over a
     // downloaded one; a downloaded one wins over self-speculation.
     const int         mtp_draft  = env_int("LLMASH_MTP_DRAFT", 3);
@@ -1044,9 +1103,9 @@ std::vector<std::string> Instance::args() {
     const std::string eagle3     = saved_drafter(model.path, ".eagle3.gguf", *cfg_);
     const std::string dspark     = or_saved(dspark_path(model.path), ".dspark.gguf");
     const std::string dflash     = or_saved(dflash_path(model.path), ".dflash.gguf");
-    // DFlash drafts a block of 7 and pays off most on code and structured output; a model's own
-    // MTP head wins on prose, so it is the default and LLMASH_PREFER_DFLASH=1 switches
-    const bool        use_dflash = !dflash.empty() && file_exists(dflash) && (!model.has_mtp || env_int("LLMASH_PREFER_DFLASH", 0) != 0);
+    // a DFlash drafter beside the model wins over its own MTP head, as it ranks first when one is looked for;
+    // LLMASH_PREFER_DFLASH=0 keeps the head
+    const bool        use_dflash = !dflash.empty() && file_exists(dflash) && (!model.has_mtp || env_int("LLMASH_PREFER_DFLASH", 1) != 0);
     const std::string draft      = saved_drafter(model.path, ".draft.gguf", *cfg_);
     const std::string fallback   = env_str("LLMASH_SPEC_FALLBACK", "ngram-mod");
     // LLMASH_SPEC_STACK=1 offers the lookup drafter beside the model's own
@@ -1058,34 +1117,49 @@ std::vector<std::string> Instance::args() {
     const auto with_lookup = [&](const char * primary) {
         return stack ? fallback + "," + primary : std::string(primary);
     };
+    // the runtime keeps a slot's recurrent state once plus once per token a drafter may roll back (need_n_rs_seq):
+    // the draft depth for the drafters that roll back, its default 3 when no type is named, a lookup chain's 31
+    int rows = 0;
     // a DSpark drafter is the default wherever there is one (LLMASH_PREFER_DSPARK=0 ranks it back below the others)
     const bool use_dspark = !dspark.empty() && file_exists(dspark) && env_int("LLMASH_PREFER_DSPARK", 1) != 0;
     if (use_dspark) {
+        rows        = dspark_max;
+        out.drafter = dspark;
         a.insert(a.end(), {"--spec-type", with_lookup("draft-dspark"), "--model-draft", dspark, "-ngld", "999",
                            "--spec-draft-n-max", std::to_string(dspark_max), "--spec-draft-n-min",
                            std::to_string(dspark_min)});
         spec_note = "dspark";
     } else if (use_dflash) {
+        rows        = env_int("LLMASH_DFLASH_DRAFT", 15);
+        out.drafter = dflash;
         a.insert(a.end(), {"--spec-type", with_lookup("draft-dflash"), "--model-draft", dflash, "-ngld", "999",
-                           "--spec-draft-n-max", std::to_string(env_int("LLMASH_DFLASH_DRAFT", 7))});
+                           "--spec-draft-n-max", std::to_string(rows)});
         spec_note = "dflash";
     } else if (model.has_mtp) {
+        rows = mtp_draft;
         a.insert(a.end(), {"--spec-type", with_lookup("draft-mtp"), "--spec-draft-n-max", std::to_string(mtp_draft)});
         spec_note = "mtp (the model's own head)";
     } else if (!mtp.empty() && file_exists(mtp)) {
+        rows        = mtp_draft;
+        out.drafter = mtp;
         a.insert(a.end(), {"--spec-type", with_lookup("draft-mtp"), "--model-draft", mtp, "-ngld", "999",
                            "--spec-draft-n-max", std::to_string(mtp_draft)});
         spec_note = "mtp";
     } else if (!eagle3.empty() && file_exists(eagle3)) {
+        rows        = mtp_draft;
+        out.drafter = eagle3;
         a.insert(a.end(), {"--spec-type", with_lookup("draft-eagle3"), "--model-draft", eagle3, "-ngld", "999",
                            "--spec-draft-n-max", std::to_string(mtp_draft)});
         spec_note = "eagle3";
     } else if (!dspark.empty() && file_exists(dspark)) {
+        rows        = dspark_max;
+        out.drafter = dspark;
         a.insert(a.end(), {"--spec-type", with_lookup("draft-dspark"), "--model-draft", dspark, "-ngld", "999",
                            "--spec-draft-n-max", std::to_string(dspark_max), "--spec-draft-n-min",
                            std::to_string(dspark_min)});
         spec_note = "dspark";
     } else if (!draft.empty() && file_exists(draft)) {
+        out.drafter = draft;
         a.insert(a.end(), {"--spec-type", with_lookup("draft-simple"), "--model-draft", draft, "-ngld", "999",
                            "--spec-draft-n-max", std::to_string(mtp_draft)});
         spec_note = "draft";
@@ -1096,12 +1170,39 @@ std::vector<std::string> Instance::args() {
                 a.insert(a.end(), {"--spec-draft-n-max", std::to_string(mtp_draft)});
             }
             spec_note = fallback;
+        } else {
+            rows = 3;
         }
     }
     if (stack && !spec_note.empty()) {
         spec_note += "+lookup";
+        rows = std::max(rows, 31);
     }
-    return a;
+    out.args = std::move(a);
+    out.note = spec_note;
+    out.rows = 1 + rows;
+    return out;
+}
+
+SlotPlan plan_slots(double room_gb, double fixed_gb, double slot_gb, double tok_gb, int ctx, int want, int pool_x,
+                    bool exact) {
+    SlotPlan p;
+    p.slots = std::max(1, want);
+    p.pool  = ctx;
+    if (tok_gb <= 0 || ctx <= 0) {
+        // a cache the header does not size: two slots sharing one context, as before
+        p.slots = exact ? p.slots : std::min(p.slots, 2);
+        return p;
+    }
+    // every slot's state, and room for one whole conversation
+    while (!exact && p.slots > 1 && fixed_gb + p.slots * slot_gb + tok_gb * ctx > room_gb) {
+        p.slots--;
+    }
+    const double  left = room_gb - fixed_gb - p.slots * slot_gb;
+    const int64_t fits = left > 0 ? static_cast<int64_t>(left / tok_gb) / 256 * 256 : 0;
+    const int64_t cap  = static_cast<int64_t>(ctx) * (exact ? p.slots : std::min(p.slots, std::max(1, pool_x)));
+    p.pool             = static_cast<int>(std::max<int64_t>(ctx, std::min(cap, fits)));
+    return p;
 }
 
 // The drafter named in the log the way the flag reads.
@@ -1295,7 +1396,7 @@ std::mutex g_load_mu;
 
 } // namespace
 
-Manager::Manager(Config cfg, Registry * reg) : cfg_(std::move(cfg)), reg_(reg) {}
+Manager::Manager(Config cfg, Registry * reg) : cfg_(std::move(cfg)), reg_(reg), local_stamp_(local_json_stamp(cfg_.root)) {}
 
 std::vector<Instance *> Manager::loaded() {
     std::lock_guard<std::mutex> lock(mu_);
@@ -1328,7 +1429,19 @@ void Manager::drop_dead() {
         }
     }
     for (Instance * in : dead) {
-        log_line(in->model.name + " died underneath us, dropping it");
+        // the next start writes over its log, so the last of it is kept beside it
+        std::string kept, base = in->logfile;
+        if (base.size() > 4 && base.compare(base.size() - 4, 4, ".log") == 0) {
+            base.erase(base.size() - 4);
+        }
+        if (const std::string tail = base.empty() ? std::string() : in->tail_log(16384); !tail.empty()) {
+            const std::string path = base + "-died-" + std::to_string(static_cast<long long>(std::time(nullptr))) + ".log";
+            std::ofstream     out(path, std::ios::binary | std::ios::trunc);
+            if (out << tail) {
+                kept = path;
+            }
+        }
+        log_line(in->model.name + " died underneath us, dropping it" + (kept.empty() ? "" : "; its last log lines are in " + kept));
         in->stop();
     }
     if (!dead.empty()) {
@@ -1418,7 +1531,11 @@ Manager::Fit Manager::fit_report(const Model & m) {
     f.weights_gb = static_cast<double>(m.size - in_ram) / GB;
     f.ram_gb     = static_cast<double>(in_ram) / GB;
     f.per_tok_gb = m.kv_bytes_tok / GB;
-    f.state_gb   = m.state_bytes / GB;
+    const SpecChoice spec = choose_spec(m, cfg_);
+    f.state_gb   = m.state_bytes * (m.state_bytes > 0 ? spec.rows : 1) / GB;
+    if (!spec.drafter.empty()) {
+        f.draft_tok_gb = read_gguf(spec.drafter).kv_bytes_per_token() / GB;
+    }
     f.native     = m.ctx_train;
     f.free_gb    = free_vram_gb().first;
     {
@@ -1442,10 +1559,9 @@ double Manager::fit_room(const Fit & f) const {
 
 // The largest context at or under `ctx` whose cache, at `kv_scale` of f16, fits.
 int Manager::fit_at(const Fit & f, int ctx, double kv_scale) const {
-    const int    parallel = cfg_.parallel > 0 ? cfg_.parallel : 1;
-    const int    n_states = parallel == 1 && side_slot_enabled() ? 2 : parallel;
-    const double fixed    = f.weights_gb * 1.05 + f.state_gb * n_states + f.compute_gb;
-    const double per_tok  = f.per_tok_gb * kv_scale * parallel;
+    // one slot holding one whole conversation; more slots and a larger shared cache are planned from what is left
+    const double fixed    = f.weights_gb * 1.05 + f.state_gb + f.compute_gb;
+    const double per_tok  = f.per_tok_gb * kv_scale;
     const double room     = fit_room(f);
     if (per_tok <= 0 || fixed + scratch_gb(ctx) + per_tok * ctx <= room) {
         return ctx;
@@ -1457,6 +1573,17 @@ int Manager::fit_at(const Fit & f, int ctx, double kv_scale) const {
         fits -= static_cast<int>(step);
     }
     return std::min(fits, ctx);
+}
+
+SlotPlan Manager::slot_plan(const Fit & f, int ctx, double kv_scale) const {
+    const bool exact = cfg_.parallel > 1;
+    const int  want  = exact ? cfg_.parallel : (side_slot_enabled() ? std::max(1, env_int("LLMASH_SLOTS", 8)) : 1);
+    // the attention mask grows with the cells a micro-batch sees, so it is priced per cell beside the cache; the
+    // pool holds three contexts by default, which keeps eight agent conversations of 100k or so resident
+    const double mask = ctx > 0 ? (scratch_gb(ctx) - 0.5) / ctx : 0.0;
+    return plan_slots(fit_room(f), f.weights_gb * 1.05 + f.compute_gb + 0.5, f.state_gb,
+                      kv_scale > 0 ? f.per_tok_gb * kv_scale + f.draft_tok_gb + mask : 0.0, ctx, want,
+                      env_int("LLMASH_POOL", 3), exact);
 }
 
 nlohmann::json Manager::fit_json(const Model & m, int ctx) {
@@ -1546,6 +1673,13 @@ int Manager::fit_ctx(const Model & m, int ctx, const LoadPrefs & prefs) {
 Instance * Manager::get(const std::string & name, int ctx, double keep_alive, bool vision, std::string & err,
                         const LoadPrefs & prefs) {
     drop_dead();
+    // a hand edit of local.json (a runtime, launch flags, a context) holds from the next load, with no restart
+    if (const long long stamp = local_json_stamp(cfg_.root); stamp != local_stamp_) {
+        Config fresh = load_config();
+        std::lock_guard<std::mutex> lock(mu_);
+        local_stamp_ = stamp;
+        take_reloadable(cfg_, fresh);
+    }
     std::optional<Model> m = reg_->find(name);
     if (!m) {
         err = "model not found";
@@ -1643,9 +1777,16 @@ Instance * Manager::get(const std::string & name, int ctx, double keep_alive, bo
                       static_cast<double>(ctx) / native);
         log_line(m->name + ": " + buf);
     }
+    const Fit      fit  = fit_report(*m);
+    const SlotPlan plan = slot_plan(fit, ctx, p.kv_on_gpu ? kv_type_scale(kv) : 0.0);
+    if (plan.slots > 2 || plan.pool > ctx) {
+        log_line(m->name + ": " + std::to_string(plan.slots) + " slots sharing " + std::to_string(plan.pool) +
+                 " cells, each conversation up to " + std::to_string(ctx));
+    }
     const double weights = static_cast<double>(m->size) / static_cast<double>(1ull << 30);
-    const double cache   = p.kv_on_gpu ? m->kv_bytes_tok * kv_type_scale(kv) * ctx : 0.0;
-    const double need    = weights * 1.05 + (cache + m->state_bytes) / static_cast<double>(1ull << 30);
+    const double cache   = p.kv_on_gpu ? m->kv_bytes_tok * kv_type_scale(kv) * plan.pool : 0.0;
+    const double need    = weights * 1.05 + cache / static_cast<double>(1ull << 30) + fit.state_gb * plan.slots +
+                           (p.kv_on_gpu ? fit.draft_tok_gb * plan.pool : 0.0);
 
     std::lock_guard<std::mutex> load_lock(g_load_mu);
     Instance *                  inst  = nullptr;
@@ -1676,6 +1817,8 @@ Instance * Manager::get(const std::string & name, int ctx, double keep_alive, bo
         auto       owned = std::make_unique<Instance>(*m, ctx, vision, &cfg_);
         owned->kv_type   = kv;
         owned->kv_on_gpu = p.kv_on_gpu;
+        owned->slots     = plan.slots;
+        owned->pool      = plan.pool;
         Instance * raw   = owned.get();
         {
             std::lock_guard<std::mutex> lock(mu_);

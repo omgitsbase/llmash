@@ -253,6 +253,184 @@ std::string ablation_path(const std::string & gguf, const Config & cfg) {
     return sidecar_target(gguf, ".ablation.gguf");
 }
 
+namespace {
+
+// a control vector's header: the architecture it was fitted for, its layers, its width, whether it projects
+struct VectorHead {
+    std::string hint;
+    int64_t     layers  = 0;
+    int64_t     width   = 0;
+    int         n_dirs  = 0;
+    bool        project = false;
+};
+
+// a metadata entry as read_layout keeps it (key, type, value): its string, or its integer (-1 for anything else)
+std::string kv_string(const std::string & raw) {
+    uint64_t klen = 0, slen = 0;
+    uint32_t type = 0;
+    if (raw.size() < 8) {
+        return "";
+    }
+    std::memcpy(&klen, raw.data(), 8);
+    size_t at = 8 + klen;
+    if (raw.size() < at + 12) {
+        return "";
+    }
+    std::memcpy(&type, raw.data() + at, 4);
+    std::memcpy(&slen, raw.data() + at + 4, 8);
+    at += 12;
+    return type == 8 && raw.size() >= at + slen ? raw.substr(at, slen) : std::string();   // GGUF_TYPE_STRING
+}
+
+int64_t kv_int(const std::string & raw) {
+    uint64_t klen = 0;
+    uint32_t type = 0;
+    if (raw.size() < 8) {
+        return -1;
+    }
+    std::memcpy(&klen, raw.data(), 8);
+    const size_t at = 8 + klen;
+    if (raw.size() < at + 4) {
+        return -1;
+    }
+    std::memcpy(&type, raw.data() + at, 4);
+    if ((type == 4 || type == 5) && raw.size() >= at + 8) {   // UINT32, INT32
+        uint32_t v = 0;
+        std::memcpy(&v, raw.data() + at + 4, 4);
+        return type == 5 ? static_cast<int64_t>(static_cast<int32_t>(v)) : static_cast<int64_t>(v);
+    }
+    if ((type == 10 || type == 11) && raw.size() >= at + 12) {   // UINT64, INT64
+        uint64_t v = 0;
+        std::memcpy(&v, raw.data() + at + 4, 8);
+        return static_cast<int64_t>(v);
+    }
+    return -1;
+}
+
+VectorHead read_vector_head(const std::string & path) {
+    VectorHead           v;
+    const ggufio::Layout l = ggufio::read_layout(path);
+    if (!l.error.empty()) {
+        return v;
+    }
+    for (const ggufio::KvEntry & e : l.kv) {
+        if (e.key == "controlvector.model_hint") {
+            v.hint = kv_string(e.raw);
+        } else if (e.key == "controlvector.layer_count") {
+            v.layers = kv_int(e.raw);
+        } else if (e.key == "controlvector.mode") {
+            v.project = kv_string(e.raw) == "project";
+        }
+    }
+    for (const ggufio::TensorEntry & t : l.tensors) {
+        if (starts_with(t.name, "direction.") && t.dims.size() == 1) {
+            if (v.n_dirs > 0 && t.dims[0] != v.width) {
+                return VectorHead{};   // (directions of two widths: not a vector of one model)
+            }
+            v.width = t.dims[0];
+            v.n_dirs++;
+        }
+    }
+    return v;
+}
+
+// two builds of one model: the base model both name, else the same basename and size; and the same geometry
+bool same_model(const GGUFInfo & a, const GGUFInfo & b) {
+    if (!a.ok || !b.ok || a.arch != b.arch || a.embd != b.embd || a.n_layer != b.n_layer) {
+        return false;
+    }
+    // a finetune names the model it was tuned from as its base too: two basenames that differ are two models
+    if (!a.basename.empty() && !b.basename.empty() && lower(a.basename) != lower(b.basename)) {
+        return false;
+    }
+    if (!a.base_repo_url.empty() && !b.base_repo_url.empty()) {
+        return lower(a.base_repo_url) == lower(b.base_repo_url);
+    }
+    return !a.basename.empty() && lower(a.basename) == lower(b.basename) && lower(a.size_label) == lower(b.size_label);
+}
+
+// the build a vector was fitted on: <stem>.gguf beside it (a sharded build's first part), or, in llmash's folder of
+// vectors, the Ollama blob of that name
+fs::path vector_source(const fs::path & vec, const Config & cfg) {
+    const std::string fname = vec.filename().string();
+    const std::string stem  = fname.substr(0, fname.size() - std::strlen(".ablation.gguf"));
+    const fs::path    dir   = vec.parent_path();
+    std::error_code   ec;
+    if (dir.filename() == "ablations" && !cfg.models_root.empty()) {
+        const fs::path blob = fs::path(cfg.models_root) / "blobs" / stem;
+        if (fs::is_regular_file(blob, ec)) {
+            return blob;
+        }
+    }
+    const fs::path same = dir / (stem + ".gguf");
+    if (fs::is_regular_file(same, ec)) {
+        return same;
+    }
+    for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        const std::string n = it->path().filename().string();
+        if (starts_with(n, stem + "-00001-of-") && ends_with(lower(n), ".gguf")) {
+            return it->path();
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+std::string find_ablation(const std::string & gguf, const Config & cfg, std::string * borrowed_from) {
+    if (borrowed_from != nullptr) {
+        borrowed_from->clear();
+    }
+    std::error_code   ec;
+    const std::string own = ablation_path(gguf, cfg);
+    if (fs::is_regular_file(own, ec)) {
+        return own;
+    }
+    const GGUFInfo me = read_gguf(gguf);
+    if (!me.ok || me.arch.empty() || me.embd <= 0 || me.n_layer <= 0) {
+        return "";
+    }
+    // beside the model first (an Ollama store's blobs hold nothing of llmash's), then llmash's folder of vectors
+    std::vector<fs::path> dirs;
+    if (fs::path(gguf).parent_path().filename() != "blobs") {
+        dirs.push_back(fs::path(gguf).parent_path());
+    }
+    dirs.push_back(fs::path(cfg.root) / "ablations");
+    const fs::path self = fs::weakly_canonical(fs::path(gguf), ec);
+    for (const fs::path & dir : dirs) {
+        std::string        best, best_src;
+        fs::file_time_type best_t{};
+        std::error_code    it_ec;
+        for (auto it = fs::directory_iterator(dir, it_ec); !it_ec && it != fs::directory_iterator(); it.increment(it_ec)) {
+            if (!ends_with(lower(it->path().filename().string()), ".ablation.gguf")) {
+                continue;
+            }
+            std::error_code e2;
+            const fs::path  src = vector_source(it->path(), cfg);
+            if (src.empty() || fs::weakly_canonical(src, e2) == self || !same_model(me, read_gguf(src.string()))) {
+                continue;
+            }
+            const VectorHead v = read_vector_head(it->path().string());
+            if (!v.project || v.hint != me.arch || v.width != me.embd || v.n_dirs == 0 || v.layers > me.n_layer) {
+                continue;
+            }
+            const fs::file_time_type t = fs::last_write_time(it->path(), e2);
+            if (best.empty() || t > best_t) {
+                best     = it->path().string();
+                best_src = src.string();
+                best_t   = t;
+            }
+        }
+        if (!best.empty()) {
+            if (borrowed_from != nullptr) {
+                *borrowed_from = best_src;
+            }
+            return best;
+        }
+    }
+    return "";
+}
+
 std::string dspark_path(const std::string & gguf) { return find_dspark(gguf); }
 
 // An MTP drafter is trained against the model, not one quantisation of it: <stem>.mtp.gguf first, else one beside
@@ -749,8 +927,29 @@ std::vector<DraftCand> find_drafters(const Model & m, bool verbose, const Say & 
             say_in(line);
         }
     };
+    // a drafter published in the repo the build came from (a dspark/ folder beside the GGUF) comes first; a search
+    // by the model's name does not find it there
+    std::vector<DraftCand> own;
+    if (const SourceRecord src = read_source(fs::path(m.path).parent_path().string(), fs::path(m.path).filename().string());
+        !src.repo.empty()) {
+        for (const auto & f : hub_files(src.repo)) {
+            const DraftKind * k = f.type == "file" && ends_with(lower(f.path), ".gguf") ? kind_of(f.path) : nullptr;
+            if (k == nullptr || k->name == "mtp" || f.size > DRAFT_SIZE_CEILING) {
+                continue; // the picker offers an MTP head of the repo with the build
+            }
+            DraftCand c;
+            c.repo  = src.repo;
+            c.file  = f.path;
+            c.kind  = k;
+            c.size  = f.size;
+            c.score = k->rank + 10;
+            c.note  = k->name + ", " + human_bytes(f.size) + ", from the build's own repo";
+            own.push_back(std::move(c));
+        }
+    }
     say("  looking for a drafter trained on " + id.name);
     std::vector<DraftCand> cands = search_for(id.name, say, until);
+    cands.insert(cands.begin(), own.begin(), own.end());
     if (cands.empty() && !id.tuned_from.empty()) {
         say("  none under its own name; looking under " + id.tuned_from + ", which it was tuned from");
         cands = search_for(id.tuned_from, say, until);

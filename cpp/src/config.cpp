@@ -659,6 +659,22 @@ std::string runtime_for(const Config & cfg, const std::string & name) {
     return "";
 }
 
+void take_reloadable(Config & into, const Config & fresh) {
+    into.ctx_override = fresh.ctx_override;
+    into.ctx_max      = fresh.ctx_max;
+    into.fit          = fresh.fit;
+    into.pin          = fresh.pin;
+    into.launch_extra = fresh.launch_extra;
+    into.runtime      = fresh.runtime;
+    into.no_mmproj    = fresh.no_mmproj;
+}
+
+long long local_json_stamp(const std::string & root) {
+    std::error_code ec;
+    const auto      t = fs::last_write_time(fs::path(root) / "local.json", ec);
+    return ec ? 0 : static_cast<long long>(t.time_since_epoch().count());
+}
+
 bool mmproj_blocked(const Config & cfg, const std::string & name) {
     std::string low = name;
     std::transform(low.begin(), low.end(), low.begin(),

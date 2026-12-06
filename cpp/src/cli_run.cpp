@@ -803,6 +803,19 @@ std::string gb_text(double gb) {
 // less context, a q8_0 cache, or the cache in system RAM. A choice is kept
 // in local.json under "fit" and reused until --ctx names something else.
 void fit_context(RunOptions & o, const json & info, int asked_ctx, bool interactive) {
+    // a model already loaded is run as it is: nothing to fit, and no reload
+    if (const HttpResult ps = http_call_json("GET", "/api/ps", nullptr, 10); ps.ok && ps.status == 200) {
+        for (const json & e : j_sub(ps.body, "models")) {
+            if (j_str(e, "name") != o.model && j_str(e, "model") != o.model) {
+                continue;
+            }
+            const int loaded = static_cast<int>(j_num(e, "context_length"));
+            if (loaded > 0 && (asked_ctx <= 0 || asked_ctx == loaded)) {
+                o.options["num_ctx"] = loaded;
+                return;
+            }
+        }
+    }
     const Config cfg   = load_config();
     json         local = clidoc::read_local_json(cfg.root);
     const json   kept  = j_sub(j_sub(local, "fit"), o.model);
@@ -835,9 +848,17 @@ void fit_context(RunOptions & o, const json & info, int asked_ctx, bool interact
     const double fixed      = weights * 1.05 + j_num(f, "state_gb") + j_num(f, "compute_gb");
     const double per_tok    = j_num(f, "cache_gb") / asked;
     const double per_tok_q8 = j_num(f, "cache_gb_q8") / asked;
+    const double free_gb = j_num(f, "free_gb");
+    const double room_gb = j_num(f, "room_gb");
+    const double budget  = j_num(f, "budget_gb");
     std::printf("\n%s%s at %s context needs %s on the card; %s is free%s\n", kDim, o.model.c_str(),
-                ctx_text(asked).c_str(), gb_text(fixed + j_num(f, "cache_gb")).c_str(),
-                gb_text(j_num(f, "free_gb")).c_str(), kReset);
+                ctx_text(asked).c_str(), gb_text(fixed + j_num(f, "cache_gb")).c_str(), gb_text(free_gb).c_str(), kReset);
+    if (budget > 0 && budget - 1.0 <= room_gb + 0.05 && room_gb < free_gb - 8.0) {
+        // the card has room, the process does not: Windows backs video memory with RAM plus pagefile
+        std::printf("%sbut one process can hold only %s now: Windows backs each GB on the card with free RAM plus\n"
+                    "pagefile. Closing programs or a larger pagefile raises it.%s\n",
+                    kDim, gb_text(room_gb).c_str(), kReset);
+    }
     struct Choice { std::string text; int ctx; std::string kv; bool on_gpu; };
     std::vector<Choice> choices;
     choices.push_back({ctx_text(fitted) + " context, on the card", fitted, "", true});

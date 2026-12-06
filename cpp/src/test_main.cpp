@@ -57,7 +57,28 @@ void write_gguf(const fs::path & p, const std::string & arch, const char * tenso
 
 } // namespace
 
+void test_plan_slots() {
+    // Qwen3.8 27B MLX4 on a 98 GB card: 1.23 GB of state a slot (16 rollback rows), 34.8 KB of q8_0 cache a token
+    const double tok = 34.8e3 / (1ull << 30), slot = 1.23, fixed = 17.85 * 1.05 + 2.0;
+    const int    ctx = 262144;
+    SlotPlan     p   = plan_slots(80.0, fixed, slot, tok, ctx, 8, 2, false);
+    check(p.slots == 8 && p.pool == 2 * ctx, "a big card: eight slots sharing two contexts");
+    p = plan_slots(80.0, fixed, slot, tok, ctx, 8, 8, false);
+    check(p.slots == 8 && p.pool > ctx && p.pool < 8 * ctx && p.pool % 256 == 0, "a larger pool stops at what fits");
+    p = plan_slots(fixed + slot * 3 + tok * ctx + 0.1, fixed, slot, tok, ctx, 8, 2, false);
+    check(p.slots == 3 && p.pool >= ctx && p.pool < ctx + 4096, "a tighter card: the slots that fit beside one whole conversation");
+    p = plan_slots(fixed + tok * ctx, fixed, slot, tok, ctx, 8, 2, false);
+    check(p.slots == 1 && p.pool == ctx, "no room for a second slot: one");
+    p = plan_slots(fixed + 1.0, fixed, slot, tok, ctx, 4, 2, true);
+    check(p.slots == 4 && p.pool == ctx, "a configured count is kept, the pool never under one context");
+    p = plan_slots(200.0, fixed, slot, tok, ctx, 4, 2, true);
+    check(p.slots == 4 && p.pool == 4 * ctx, "a configured count gets a whole context each when it fits");
+    p = plan_slots(80.0, fixed, slot, 0.0, ctx, 8, 2, false);
+    check(p.slots == 2 && p.pool == ctx, "an unsized cache keeps two slots in one context");
+}
+
 int main() {
+    test_plan_slots();
     const fs::path dir = fs::temp_directory_path() / "llmash_cpp_test";
     fs::remove_all(dir);
     fs::create_directories(dir / "nested");
@@ -303,6 +324,27 @@ int main() {
               "a failed CUDA call is reported by its error and function, not the abort line");
         check(explain_load_failure("CUDA error: out of memory\n  current device: 0, in function alloc at x.cu:1\n", cfg).rfind("Not enough VRAM", 0) == 0,
               "a CUDA out of memory still reads as not enough VRAM");
+        const std::string fit_then_load =
+            "0.00.339.910 E llama_model_load: error loading model: error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'\r\n"
+            "0.00.339.916 E llama_model_load_from_file_impl: failed to load model\r\n"
+            "0.00.339.953 E common_fit_params: encountered an error while trying to fit params to free device memory: failed to load model\r\n";
+        check(explain_load_failure(fit_then_load, cfg).rfind("The runtime's llama.cpp does not know this model's tokenizer (qwen4)", 0) == 0,
+              "a tokenizer the runtime lacks reads as a runtime older than the model, not as memory");
+        check(explain_load_failure("llama_model_load: error loading model: missing tensor 'blk.0.foo'\n"
+                                   "common_fit_params: encountered an error while trying to fit params to free device memory: failed to load model\n", cfg) ==
+                  "llama.cpp could not load this model: missing tensor 'blk.0.foo'",
+              "a model that cannot be read is reported in llama.cpp's words, not as memory");
+        check(explain_load_failure("common_fit_params: failed to fit params to free device memory\n", cfg).rfind("llama.cpp couldn't fit", 0) == 0,
+              "a real fit failure still reads as memory");
+    }
+    {
+        Config live, fresh;
+        fresh.runtime["qwen4"]      = "C:/rt/llama-server.exe";
+        fresh.launch_extra["qwen4"] = {"-bs"};
+        live.kv_type                = "q8_0";
+        take_reloadable(live, fresh);
+        check(live.runtime.count("qwen4") == 1 && live.launch_extra.count("qwen4") == 1 && live.kv_type == "q8_0",
+              "a reload takes local.json's runtime and launch flags and leaves the rest");
     }
     {
         AblateView v;

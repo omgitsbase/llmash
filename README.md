@@ -51,9 +51,9 @@ the latest release with `--stable`. `ollama` is installed as an alias of
 `llmash`.
 
 The installer puts `llmash` on PATH, fetches the runtime for the hardware and
-starts the server. An NVIDIA card from Turing (RTX 20) on with driver 580 or
-newer gets llmash's CUDA 13 runtime; anything else gets upstream llama.cpp's
-Vulkan or CPU build, and models load into system RAM.
+starts the server. An NVIDIA card from Turing (GTX 16, RTX 20) on with driver
+580 or newer gets llmash's CUDA 13 runtime; anything else gets upstream
+llama.cpp's Vulkan or CPU build, and models load into system RAM.
 
 | | Windows | Linux |
 |---|---|---|
@@ -66,9 +66,8 @@ A machine install is usable by every user and writable by administrators only.
 On Linux the service runs as the `llmash` account, with models in
 `/var/lib/llmash/models` unless a folder is already set. `link.json`, which
 holds the key for `llmash link`, is readable by its owner alone: mode 0600 on
-Linux; the user, SYSTEM and Administrators on Windows. `llmash update` applies
-this to installs made by older versions. An install takes its settings from one
-it replaces.
+Linux; the user, SYSTEM and Administrators on Windows. An install takes its
+settings from one it replaces.
 
 Over SSH, or from a script on Windows, save the installer and pass options on
 the command line; with none it lists them:
@@ -79,6 +78,24 @@ powershell -ExecutionPolicy RemoteSigned -File .\install.ps1 -NoOllama
 ```
 
 ## Performance
+
+Please read [`bench/bench.py`](bench/bench.py) (one stream) and
+[`bench/bench_batch.py`](bench/bench_batch.py) (several at once) before making
+or checking a speed claim about llmash. Every number below comes from them, and
+a number measured another way is a different number:
+
+- One file: every provider in a comparison runs the same weights, and each row
+  names its file. An NVFP4 build next to another engine's 4-bit one compares two
+  models, not two engines.
+- Decode only: tokens per second from the first streamed token to the last,
+  through the OpenAI-compatible API. Model load and prompt processing are left
+  out.
+- Several different prompts: one prompt repeated at temperature 0 lets a
+  drafter replay its own earlier reply, which measured seven times faster and
+  says nothing about real use. One reply is one sample; a row is a median.
+- Drafting on, as each provider ships it. llmash verifies several drafted
+  tokens a round (see [Speculation](#speculation)), so a loop that decodes one
+  token at a time, such as `llama-bench`, measures something else.
 
 ### Batching
 
@@ -168,7 +185,7 @@ the "Ollama's file" row of each table is llmash on that same file.
 
 An agent keeps one long conversation and makes short side calls between its
 turns (a title, a summary, a tool's sub-task). A model runs two slots that
-share one cache, so a side call no longer pushes the conversation out. Each
+share one cache, so a side call does not push the conversation out. Each
 request reads only its own run of the cache, so a reply is the one a server of
 one slot gives for the same history, and a short call beside a long
 conversation does not scan the conversation's cells.
@@ -183,9 +200,6 @@ its turns:
 | second side call | 14 s | 0.3 s |
 | RAM of the server, peak | 13.8 GB | 6.2 GB |
 | RAM of the server, loaded | 8.1 GB | 4.8 GB |
-
-The replies of every step are the ones 0.5.11 gives when its cache still holds
-the conversation, checked token for token.
 
 Two streams at once on the same model, `bench/bench_batch.py` (greedy, 600
 tokens): 189 tok/s together on 0.5.11, which queued the second request, and
@@ -366,7 +380,7 @@ builds generated 21% (Qwen3.8-27B) and 25% (Gemma 4 E4B) more tokens than Q8_0.
 |---|---|---|
 | `rco` | a published GSQ-RCO build: learned 3-bit grids, one type per tensor | the hub has one for the model |
 | `custom` | an RCO build assembled here: 3 bits, one type per tensor | always, for a model with no published one |
-| `medium` | NVFP4 when every card is sm_120 (0.5.0 and up), from another repository of the same model when this one has none (0.5.1 and up); otherwise Q4_K_M or the nearest 4-bit build | always |
+| `medium` | NVFP4 when every card is sm_120, from another repository of the same model when this one has none; otherwise Q4_K_M or the nearest 4-bit build | always |
 | `large` | Q8_0, or the nearest 6-8 bit build | always |
 
 NVFP4 stores weights as 4-bit floats with an FP8 scale per 16 values. Cards of
@@ -410,9 +424,8 @@ A llama.cpp fork, fetched beside the program by the installer and refreshed by
   when its cells block a request's run. Qwen3.8 Flash Next, whose sparse
   attention picks cells by their place in the whole cache, reads all of it.
 - Prompt states saved for later go to pinned memory that grows with them: one
-  1 GB slab at load, the next ones pinned while the server is idle, where the
-  cache's whole size (4 GB) was pinned at load (`LLAMA_STATE_PIN=0` keeps them
-  in plain memory).
+  1 GB slab at load, the next ones pinned while the server is idle
+  (`LLAMA_STATE_PIN=0` keeps them in plain memory).
 - Recurrent state in BF16 for the delta-net and RWKV models, as vLLM keeps it.
 - Draft head: an MTP head drafts through the 131,072 most frequent rows of the
   LM head, requantized to Q4_K at load. Verification reads the full head. An MTP
@@ -441,33 +454,8 @@ A llama.cpp fork, fetched beside the program by the installer and refreshed by
 - Every fusion is matched on the graph, not by model name. Each has a bit in
   `GGML_CUDA_FUSE_OFF` that turns it off.
 
-Through build 770 each release's runtime was checked for the same greedy text as
-the previous one on dense, mixture-of-experts and delta-net models, across
-NVFP4, 3-bit and 4-bit builds, with MTP and n-gram drafting, and on 1, 2 and 3
-GPUs under layer split. Build 776 changes the text on purpose: the BF16
-recurrent state (wikitext-2 perplexity of Qwen3.6 35B-A3B 5.8651 against 5.8716
-with F32 state) and the FP8 cache where a checkpoint declares one. Build 777
-moves the numbers slightly: a shared expert goes through the expert kernels'
-quantization and small products sum in another order (perplexity 5.8791, 5.8751
-with the shared expert computed apart). Build 778 changes the drafts: the MTP
-block in Q8_0 proposes slightly different tokens, and a greedy reply can then
-part at a near tie (acceptance 0.653 against 0.658 with the block in BF16, over
-eight greedy replies); perplexity is unchanged at 5.8791. Build 779 drafts
-Gemma 4's assistant through its centroid head, which proposes slightly
-different tokens (acceptance unchanged), and keeps a draft's length to the end
-of a capped reply. Build 780 runs on Turing cards (GTX 16, RTX 20), where one
-norm kernel needed more registers than its block could have. Build 782 sums a
-verify's quantized products in another order (a warp per row set) and fuses
-more norms; perplexity at verify width moves by 0.02 to 0.12%, and one stream
-drafts behind its verify on the device as several streams already did. Build
-785 keeps the text: two slots sharing a cache give the replies one slot gives
-for the same history on Qwen3.8 27B (3-bit), Gemma 4 E4B (8-bit, assistant
-drafter) and Qwen3.6 35B-A3B (NVFP4), and one slot the replies of build 782.
-Build 789 fixes Qwen3.8 Flash Next after a long prompt (its replies turned to
-"!!!!" past about 200,000 tokens) and a crash when the first requests on a
-freshly loaded server with many slots came in together, and keeps the text of
-the others (Gemma 4 E4B and Qwen3.6 35B-A3B as build 782 gave it).
-Each release's notes list what it was checked with.
+Each release's [notes](https://github.com/omgitsbase/llmash/releases) list what
+changed in the runtime and what it was checked with.
 
 ## Models and pulling
 
@@ -503,14 +491,13 @@ none.
 ## Classifiers
 
 A classifier answers questions about a text from one forward pass and generates
-nothing (0.5.2 and up). The hub tags them `text-classification`: decision models
+nothing. The hub tags them `text-classification`: decision models
 such as Laya, Jev-Style and decider, and rerankers with a scoring head. `pull`
 records the tag and takes what the repository publishes for reading the
 answers: Laya's decision head is fetched as a sidecar beside the encoder; a
 verdict or answer-letter model gets its readout written to
-`<model>.classifier.json`; a scoring head inside the GGUF needs nothing more. A
-model pulled earlier gets the same the first time it is shown or run. `show`
-lists such a model with the capability `classification`.
+`<model>.classifier.json`; a scoring head inside the GGUF needs nothing more.
+`show` lists such a model with the capability `classification`.
 
 `run` on a classifier takes questions first, one per line, then judges every
 line of text against them:
@@ -688,7 +675,7 @@ wins over the file.
 | `LLMASH_FP4` | `1` or `0`: whether every card runs FP4, instead of asking nvidia-smi |
 | `LLMASH_SPEC_FALLBACK` | drafter for models without one (default `ngram-mod`; `none` for no drafting) |
 | `LLMASH_MTP_DRAFT` | tokens an MTP head drafts per round (default 3) |
-| `LLMASH_PREFER_DFLASH` | draft with a DFlash drafter beside the model even when it has an MTP head |
+| `LLMASH_PREFER_DFLASH` | `0` to draft with the model's MTP head when a DFlash drafter is beside it too (default: the DFlash drafter) |
 | `LLMASH_TUNE_OFF` | disable individual tuning: `cache-reuse,cache-ram,batch,prio` |
 | `LLMASH_RCO_THREADS` | cores a custom build may quantize on (default: all but one) |
 

@@ -136,6 +136,11 @@ std::string sidecar_target(const std::string & gguf, const char * suffix);
 // Where a model's ablation vector is written and looked for: beside the weights, or in llmash's own folder
 // for a model kept in an Ollama store's content-addressed blobs.
 std::string ablation_path(const std::string & gguf, const Config & cfg);
+// The ablation vector a model loads: its own (ablation_path), else one fitted on another build of the same model
+// (beside it, or in llmash's folder of vectors): same base model (general.base_model repo, else basename and size),
+// same architecture, width and layer count, and a projecting vector of that width. "" when there is none.
+// borrowed_from: that other build's file, empty when the vector is the model's own.
+std::string find_ablation(const std::string & gguf, const Config & cfg, std::string * borrowed_from = nullptr);
 // A DSpark drafter beside the weights, matched by name with the
 // quantisation ignored, or "".
 std::string dspark_path(const std::string & gguf);

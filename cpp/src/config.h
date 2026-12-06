@@ -65,6 +65,10 @@ std::vector<std::string> launch_extra_for(const Config & cfg, const std::string 
 // The llama-server named for this model in local.json, or empty for the runtime's own.
 std::string runtime_for(const Config & cfg, const std::string & name);
 bool mmproj_blocked(const Config & cfg, const std::string & name);
+// The local.json settings a running server takes without a restart.
+void take_reloadable(Config & into, const Config & fresh);
+// When local.json last changed, so a running server notices a hand edit; 0 when there is none.
+long long local_json_stamp(const std::string & root);
 
 std::string exe_dir();
 

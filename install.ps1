@@ -50,6 +50,35 @@ function Good ($m) { Write-Host "  $m" -ForegroundColor Green }
 function Warn ($m) { Write-Host "  $m" -ForegroundColor Yellow }
 function Die  ($m) { Write-Host ''; Write-Host "  $m" -ForegroundColor Red; exit 1 }
 
+# A private channel (LLMASH_REPO other than the public repo) needs a GitHub login to read its releases: the token from
+# LLMASH_GITHUB_TOKEN, GH_TOKEN or GITHUB_TOKEN, else the GitHub CLI's own (gh auth login). The public repo never gets one
+$Token = ''
+if ($Repo -ne 'omgitsbase/llmash') {
+    foreach ($v in @($env:LLMASH_GITHUB_TOKEN, $env:GH_TOKEN, $env:GITHUB_TOKEN)) { if ($v) { $Token = $v; break } }
+    if (-not $Token -and (Get-Command gh -ErrorAction SilentlyContinue)) {
+        try { $Token = ([string](& gh auth token 2>$null)).Trim() } catch { $Token = '' }
+    }
+    if (-not $Token) { Die "$Repo is private: sign in with 'gh auth login' (an account that can see it), or set LLMASH_GITHUB_TOKEN" }
+}
+function ApiHeaders {
+    $h = @{ 'User-Agent' = 'llmash-installer'; Accept = 'application/vnd.github+json' }
+    if ($Token) { $h['Authorization'] = "Bearer $Token" }
+    return $h
+}
+# where an asset downloads from: on a private channel its API address answers (with the login) with a short-lived link
+# to the file, which needs none
+function AssetUrl ($asset) {
+    if (-not $Token) { return $asset.browser_download_url }
+    $req = [System.Net.HttpWebRequest]::Create($asset.url)
+    $req.UserAgent = 'llmash-installer'; $req.Accept = 'application/octet-stream'; $req.Timeout = 60000
+    $req.Headers['Authorization'] = "Bearer $Token"
+    $req.AllowAutoRedirect = $false
+    $resp = $req.GetResponse()
+    try { $loc = $resp.Headers['Location'] } finally { $resp.Close() }
+    if (-not $loc) { throw "GitHub gave no link for $($asset.name)" }
+    return $loc
+}
+
 # With no keyboard to answer on (SSH, a script), it installs only as spelled out.
 $Interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
 $Elevated    = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
@@ -123,7 +152,7 @@ function Fetch ($asset, $dest) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     for ($try = 1; ; $try++) {
         try {
-            Download $asset.browser_download_url $dest $asset.name
+            Download (AssetUrl $asset) $dest $asset.name
             if ("$($asset.digest)" -match '^sha256:([0-9a-f]{64})$' -and
                 (Get-FileHash $dest -Algorithm SHA256).Hash -ne $Matches[1]) {
                 throw "$($asset.name) does not match the release's SHA-256"
@@ -428,7 +457,7 @@ Lock-Root $Root
 $zip = Join-Path $env:TEMP $Asset
 try {
     $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" `
-        -Headers @{ 'User-Agent' = 'llmash-installer'; Accept = 'application/vnd.github+json' } -TimeoutSec 30
+        -Headers (ApiHeaders) -TimeoutSec 30
 } catch {
     Die "could not read the latest release of $Repo  ($($_.Exception.Message))"
 }
@@ -437,7 +466,7 @@ $release = $rel
 if ($Tag) {
     try {
         $rel = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/tags/$Tag" `
-            -Headers @{ 'User-Agent' = 'llmash-installer'; Accept = 'application/vnd.github+json' } -TimeoutSec 30
+            -Headers (ApiHeaders) -TimeoutSec 30
     } catch {
         Die "could not read the $Tag build of $Repo  ($($_.Exception.Message))"
     }
@@ -501,7 +530,7 @@ if ($Runtime -eq 'auto' -and (Test-Path $RtExe) -and (Test-Path $stampHere)) {
     $stampAsset = $release.assets | Where-Object { $_.name -eq 'RUNTIME.txt' } | Select-Object -First 1
     if ($stampAsset) {
         try {
-            $theirs = ([string](Invoke-RestMethod $stampAsset.browser_download_url -TimeoutSec 30)).Trim()
+            $theirs = ([string](Invoke-RestMethod (AssetUrl $stampAsset) -TimeoutSec 30)).Trim()
             $mine   = (Get-Content $stampHere -Raw).Trim()
             if ($theirs -and $mine -ne $theirs) { $stale = $true; Say "runtime here is $mine; the release carries $theirs" }
         } catch { }

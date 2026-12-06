@@ -2,7 +2,17 @@
 
 #include <subprocess.h>
 
+#include <atomic>
 #include <cstdio>
+
+#ifdef _WIN32
+#    ifndef WIN32_LEAN_AND_MEAN
+#        define WIN32_LEAN_AND_MEAN
+#    endif
+#    include <windows.h>
+#else
+#    include <signal.h>
+#endif
 
 namespace llmash {
 
@@ -33,6 +43,31 @@ private:
     subprocess_s proc_{};
     bool         created_ = false;
 };
+
+// The run a Ctrl+C stops. The child has no console of its own (no window), so the key never reaches it, and
+// before this it ran on after llmash quit and finished its work anyway.
+std::atomic<subprocess_s *> g_child{nullptr};
+std::atomic<bool>           g_interrupted{false};
+
+#ifdef _WIN32
+BOOL WINAPI on_ctrl(DWORD type) {
+    if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT) {
+        return FALSE;
+    }
+    g_interrupted = true;
+    if (subprocess_s * p = g_child.load()) {
+        TerminateProcess(static_cast<HANDLE>(p->hProcess), 1);
+    }
+    return TRUE;  // llmash stays up to clean after the run
+}
+#else
+void on_sigint(int) {
+    g_interrupted = true;
+    if (subprocess_s * p = g_child.load()) {
+        kill(p->child, SIGKILL);
+    }
+}
+#endif
 
 } // namespace
 
@@ -73,12 +108,41 @@ ProcessResult run_hidden(const std::vector<std::string> & argv, const std::strin
     return result;
 }
 
-int run_streaming(const std::vector<std::string> & argv, const std::function<void(const std::string &)> & on_line) {
+int run_streaming(const std::vector<std::string> & argv, const std::function<void(const std::string &)> & on_line,
+                  bool * interrupted) {
     ScopedProcess proc;
     const int     options = subprocess_option_no_window | subprocess_option_inherit_environment |
                         subprocess_option_combined_stdout_stderr;
     if (!proc.create(argv, options)) {
         return -1;
+    }
+#ifdef _WIN32
+    // the child dies with llmash however llmash ends (a closed window, a crash), never left running on the card
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job != nullptr) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim{};
+        lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim, sizeof(lim)) ||
+            !AssignProcessToJobObject(job, static_cast<HANDLE>(proc.get()->hProcess))) {
+            CloseHandle(job);
+            job = nullptr;
+        }
+    }
+#else
+    struct sigaction old_sa {};
+#endif
+    if (interrupted != nullptr) {
+        g_interrupted = false;
+        g_child       = proc.get();
+#ifdef _WIN32
+        SetConsoleCtrlHandler(on_ctrl, TRUE);
+#else
+        struct sigaction sa {};
+        sa.sa_handler = on_sigint;
+        sa.sa_flags   = SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT, &sa, &old_sa);
+#endif
     }
     FILE * out = subprocess_stdout(proc.get());
     if (out != nullptr) {
@@ -105,6 +169,20 @@ int run_streaming(const std::vector<std::string> & argv, const std::function<voi
     }
     int code = -1;
     subprocess_join(proc.get(), &code);
+    if (interrupted != nullptr) {
+#ifdef _WIN32
+        SetConsoleCtrlHandler(on_ctrl, FALSE);
+#else
+        sigaction(SIGINT, &old_sa, nullptr);
+#endif
+        g_child      = nullptr;
+        *interrupted = g_interrupted.load();
+    }
+#ifdef _WIN32
+    if (job != nullptr) {
+        CloseHandle(job);
+    }
+#endif
     return code;
 }
 

@@ -501,6 +501,12 @@ bool is_fp4(const std::string & name) {
     return u.find("NVFP4") != std::string::npos || u.find("MXFP4") != std::string::npos;
 }
 
+// An MLX 4-bit build, repacked here for the A4T kernels
+bool is_mlx4(const std::string & name) { return equal_fold(name, "MLX4"); }
+
+// A 4-bit format offered from another repository: never a GSQ-RCO build, never the large one
+bool is_4bit_format(const std::string & name) { return is_fp4(name) || is_mlx4(name); }
+
 // The one choice that costs bandwidth and minutes, so it is confirmed.
 bool confirm_custom(const QuantInfo & custom, const std::vector<QuantInfo> & plain, const std::string & source) {
     const QuantInfo * ref = nearest_by_size(plain, custom.size);
@@ -580,7 +586,7 @@ BuildChoice choose_build(ApiClient & api, const std::string & model, std::string
     // a GSQ-RCO repository's own builds are what it is for, whatever their files are called
     const bool gsq_repo = lower(repo).find("gsq-rco") != std::string::npos;
     const auto own_gsq_build = [&](const QuantInfo & q) {
-        return q.repo.empty() && !is_fp4(q.name) && !is_rco(q.name) &&
+        return q.repo.empty() && !is_4bit_format(q.name) && !is_rco(q.name) &&
                (gsq_repo || lower(q.name).find("gsq-rco") != std::string::npos);
     };
     std::vector<QuantInfo> quants, plain, custom, published, own_gsq;
@@ -593,7 +599,7 @@ BuildChoice choose_build(ApiClient & api, const std::string & model, std::string
             qi.fetch = static_cast<int64_t>(j_num(q, "fetch"));
             qi.repo  = j_str(q, "repo");
             quants.push_back(qi);
-            if (!qi.repo.empty() && !is_fp4(qi.name)) {
+            if (!qi.repo.empty() && !is_4bit_format(qi.name)) {
                 published.push_back(qi);  // a GSQ-RCO build from elsewhere
             } else if (own_gsq_build(qi)) {
                 own_gsq.push_back(qi);
@@ -651,12 +657,13 @@ BuildChoice choose_build(ApiClient & api, const std::string & model, std::string
         const auto            add = [&](const char * label, const QuantInfo & q) {
             if (shown.insert(lower(q.name) + "@" + q.repo).second) {
                 const bool nvfp = equal_fold(q.name, "NVFP4");
-                basic.push_back(Row{build_row(label, q, nvfp ? "NVFP4, FP8 quality" : ""), q.name, q.size, false, q.repo});
+                basic.push_back(Row{build_row(label, q, nvfp ? "NVFP4, FP8 quality" : is_mlx4(q.name) ? "MLX 4-bit, A4T kernels" : ""),
+                                    q.name, q.size, false, q.repo});
             }
         };
         add("medium", plain[static_cast<size_t>(t.medium)]);
         // an FP4 build is never the large one: with nothing wider than medium there is no large row
-        if (!is_fp4(plain[static_cast<size_t>(t.large)].name)) {
+        if (!is_4bit_format(plain[static_cast<size_t>(t.large)].name)) {
             add("large", plain[static_cast<size_t>(t.large)]);
         }
     } else {
@@ -667,9 +674,10 @@ BuildChoice choose_build(ApiClient & api, const std::string & model, std::string
     std::stable_sort(basic.begin(), basic.end(), [](const Row & a, const Row & b) { return a.size < b.size; });
     for (const auto & q : quants) {
         const bool own  = own_gsq_build(q);
-        const bool gsq  = own || (!q.repo.empty() && !is_fp4(q.name));
+        const bool gsq  = own || (!q.repo.empty() && !is_4bit_format(q.name));
         const bool nvfp = equal_fold(q.name, "NVFP4");
-        full.push_back(Row{build_row(gsq ? "rco" : "", q, gsq ? gsq_desc(q.name) : nvfp ? "NVFP4, FP8 quality" : ""),
+        full.push_back(Row{build_row(gsq ? "rco" : "", q,
+                                     gsq ? gsq_desc(q.name) : nvfp ? "NVFP4, FP8 quality" : is_mlx4(q.name) ? "MLX 4-bit, A4T kernels" : ""),
                            q.name, q.size, false, q.repo, own});
     }
     if (registry_build) {
@@ -709,7 +717,7 @@ BuildChoice choose_build(ApiClient & api, const std::string & model, std::string
             if (basic[i].gsq) return static_cast<int>(i);
         }
         for (size_t i = 0; i < basic.size(); i++) {
-            if (!basic[i].repo.empty() && !is_fp4(basic[i].quant)) return static_cast<int>(i);
+            if (!basic[i].repo.empty() && !is_4bit_format(basic[i].quant)) return static_cast<int>(i);
         }
         for (size_t i = 0; i < basic.size(); i++) {
             if (is_rco(basic[i].quant)) return static_cast<int>(i);
@@ -1286,9 +1294,13 @@ Tiers tiers_of(const std::vector<QuantInfo> & quants, bool fp4) {
         }
         return -1;
     };
-    // MXFP4 is the medium build on every card; NVFP4 never stands in for it
+    // MXFP4 is the medium build on every card; an MLX4 build (listed only where the A4T kernels run) stands in for it,
+    // NVFP4 never does
     (void) fp4;
     t.medium = fp4_build("MXFP4");
+    if (t.medium < 0) {
+        t.medium = find({"MLX4"});
+    }
     if (t.medium < 0) {
         t.medium = find({"Q4_K_M", "UD-Q4_K_XL", "Q4_K_S", "IQ4_XS", "IQ4_NL", "Q4_0", "Q5_K_S"});
     }
@@ -2197,6 +2209,7 @@ int cmd_ablate(const std::vector<std::string> & args, ApiClient & api, const Con
         const std::string gguf = m->path;
         // the very path the launch-time pickup looks for, so the auto-applied sidecar is exactly this file
         const std::string out   = ablation_path(gguf, cfg);
+        const std::string part  = out + ".part";  // the run writes here; a finished one is moved over out
         {
             std::error_code mk;
             fs::create_directories(fs::path(out).parent_path(), mk);
@@ -2298,12 +2311,13 @@ int cmd_ablate(const std::vector<std::string> & args, ApiClient & api, const Con
             "--harmless",      (fs::path(dd) / "harmless.txt").string(),
             "--harmful-eval",  (fs::path(dd) / "harmful_eval.txt").string(),
             "--harmless-eval", (fs::path(dd) / "harmless_eval.txt").string(),
-            "--level", level, "-o", out,
+            "--level", level, "-o", part,
         };
         // Turn the tool's machine output into a couple of friendly, in-place status lines.
         std::string kl;
         std::deque<std::string> said;   // the tool's last lines that were not progress, for an error worth reading
-        const int   rc = run_streaming(argv, [&](const std::string & line) {
+        bool        cancelled = false;
+        int         rc        = run_streaming(argv, [&](const std::string & line) {
             if (line.rfind("ablate: ", 0) != 0) {
                 if (!line.empty()) {
                     said.push_back(line);
@@ -2336,14 +2350,32 @@ int cmd_ablate(const std::vector<std::string> & args, ApiClient & api, const Con
                 // the tool's refusal count only checks how an answer opens, so it is not shown as a result
                 std::printf("\r                                                      \r");  // clear the status line
             }
-        });
+        }, &cancelled);
+        // only a finished run replaces the sidecar; a stopped or failed one leaves the model as it was
+        bool wrote = false;
+        if (rc == 0 && !cancelled && file_exists(part)) {
+            std::error_code mv;
+            fs::rename(part, out, mv);
+            wrote = !mv;
+        }
+        {
+            std::error_code rm;
+            fs::remove(part, rm);
+        }
         if (progress) {
             // a finished run stays on screen as its summary; a failed one makes way for the reason
-            if (rc == 0 && file_exists(out)) {
+            if (wrote) {
                 progress->stop();
             } else {
                 progress->stop_and_clear();
             }
+        }
+        if (cancelled) {
+            std::printf("\nStopped. Nothing was written: '%s' loads as it did before.\n", name.c_str());
+            return 130;
+        }
+        if (rc == 0 && !wrote) {
+            rc = 1;  // the tool finished but its vector could not be put in place
         }
         if (rc == 2) {
             std::fprintf(stderr,
@@ -2352,11 +2384,15 @@ int cmd_ablate(const std::vector<std::string> & args, ApiClient & api, const Con
                          name.c_str());
             return 2;
         }
-        if (rc != 0 || !file_exists(out)) {
+        if (rc != 0) {
             std::printf("\n");
             std::string all;
             for (const std::string & l : said) {
                 all += l + "\n";
+            }
+            if (all.find("unknown pre-tokenizer type: '") != std::string::npos) {
+                die("Error: this runtime does not know the tokenizer of '" + name + "', so it cannot ablate it; "
+                    "`llmash update` brings a newer runtime when there is one");
             }
             if (const size_t at = all.find("unknown model architecture: '"); at != std::string::npos) {
                 const size_t s = at + 29;

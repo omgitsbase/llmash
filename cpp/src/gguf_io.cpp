@@ -47,6 +47,7 @@ TypeInfo type_info(uint32_t t) {
         case 29: return {256, 56};   // IQ1_M
         case 30: return {1, 2};      // BF16
         case 39: return {32, 17};    // MXFP4
+        case 44: return {64, 36};    // A4T (MLX affine 4-bit in tiles)
         default: return {1, 4};
     }
 }
@@ -259,6 +260,8 @@ Layout read_layout(const std::string & path) {
     head.resize(static_cast<size_t>(in.gcount()));
     return layout_from(head);
 }
+
+std::string header_bytes(const Layout & l) { return whole_header(l); }
 
 int64_t write_header(const std::string & path, const Layout & l, std::string & err) {
     const std::string h = whole_header(l);

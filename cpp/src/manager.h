@@ -26,6 +26,26 @@ struct LoadPrefs {
 // starts a Manager::get error when the turn carried media the model has no projector for
 inline const std::string kNoProjector = "no projector: ";
 
+// The slots a model runs with and the one cache they share, from what the card holds: every slot keeps its own
+// recurrent state (times the rows a drafter rolls back through), the cache is shared and each conversation gets up to
+// the context. `exact` is a configured slot count, kept even when it does not fit.
+// The drafter flags for a model, how the log names them, and the recurrent-state rows a slot keeps for it
+// (1 + the tokens it may roll back).
+struct SpecChoice {
+    std::vector<std::string> args;
+    std::string              note;
+    int                      rows = 1;
+    std::string              drafter;  // a separate drafter's GGUF, whose own cache is as long as the target's
+};
+SpecChoice choose_spec(const Model & model, const Config & cfg);
+
+struct SlotPlan {
+    int slots = 1;
+    int pool  = 0;  // cache cells, every slot together
+};
+SlotPlan plan_slots(double room_gb, double fixed_gb, double slot_gb, double tok_gb, int ctx, int want, int pool_x,
+                    bool exact);
+
 class Instance {
 public:
     Instance(Model m, int ctx, bool vision, Config * cfg);
@@ -45,6 +65,8 @@ public:
 
     Model  model;
     int    ctx = 0;
+    int    slots = 0;  // planned by Manager::get; 0 keeps the configured layout
+    int    pool  = 0;
     bool   vision = false;
     std::string kv_type;         // the cache type it was started with
     bool        kv_on_gpu = true;
@@ -83,14 +105,16 @@ public:
 
     // What a context costs on this card, from the model's header.
     struct Fit {
-        double weights_gb = 0, state_gb = 0, compute_gb = 0, free_gb = 0, total_gb = 0;
+        double weights_gb = 0, state_gb = 0, compute_gb = 0, free_gb = 0, total_gb = 0;  // state_gb: one slot's
         double ram_gb     = 0;  // weights llama.cpp keeps in RAM: the input layer
         double per_tok_gb = 0;  // an f16 cache, per token
+        double draft_tok_gb = 0;  // the drafter's own f16 cache, per token of the target's
         int    native     = 0;
     };
     Fit            fit_report(const Model & m);
     double         fit_room(const Fit & f) const;
     int            fit_at(const Fit & f, int ctx, double kv_scale) const;
+    SlotPlan       slot_plan(const Fit & f, int ctx, double kv_scale) const;
     nlohmann::json fit_json(const Model & m, int ctx);
 
     // The context an OpenAI-API request loads, and how: a forced or kept
@@ -108,6 +132,7 @@ public:
 private:
     Config      cfg_;
     Registry *  reg_;
+    long long   local_stamp_ = 0;  // local.json as cfg_ last read it
     std::mutex  mu_;
     std::vector<std::unique_ptr<Instance>> live_;
     std::map<std::string, int> stalls_; // loads per model that stopped moving
@@ -137,6 +162,8 @@ bool can_offload();
 // built for, so FP4 weights run on its tensor cores;
 // LLMASH_FP4=1 or 0 says so without asking nvidia-smi
 bool gpus_all_blackwell();
+// Every card is NVIDIA from Ampere on, which the A4T kernels of an MLX4 build need.
+bool gpus_all_ampere();
 // nvidia-smi's compute_cap lines ("12.0"): at least one card, and every one sm_120
 bool all_blackwell(const std::string & compute_caps);
 std::pair<int, uint64_t> cpu_threads_and_mask();

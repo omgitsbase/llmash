@@ -143,6 +143,34 @@ case $(uname -m) in
 esac
 say "linux $ARCH"
 command -v curl >/dev/null 2>&1 || die 'curl is needed to download llmash'
+
+# A private channel (LLMASH_REPO other than the public repo) needs a GitHub login to read its releases: the token from
+# LLMASH_GITHUB_TOKEN, GH_TOKEN or GITHUB_TOKEN, else the GitHub CLI's own (gh auth login). The public repo never gets one
+TOKEN=
+if [ "$REPO" != omgitsbase/llmash ]; then
+    TOKEN=${LLMASH_GITHUB_TOKEN:-${GH_TOKEN:-${GITHUB_TOKEN:-}}}
+    [ -n "$TOKEN" ] || TOKEN=$(gh auth token 2>/dev/null || :)
+    [ -n "$TOKEN" ] || die "$REPO is private: sign in with 'gh auth login' (an account that can see it), or set LLMASH_GITHUB_TOKEN"
+fi
+# curl with the login when there is one (curl leaves it off the redirect to the file's host)
+gh_curl() {
+    if [ -n "$TOKEN" ]; then curl -H "Authorization: Bearer $TOKEN" "$@"; else curl "$@"; fi
+}
+# a private release's asset by name in its JSON ($1, $2): its API address, fetched with fetch_asset
+asset_api() {
+    awk -v n="$2" '
+        /"url": *"https:\/\/api\.github\.com\/repos\/.*\/releases\/assets\/[0-9]+"/ { s = $0; sub(/.*"url": *"/, "", s); sub(/".*/, "", s); u = s }
+        /"name": *"/ { s = $0; sub(/.*"name": *"/, "", s); sub(/".*/, "", s); if (u != "" && s == n) { print u; exit } }' "$1"
+}
+# a release asset ($1) with curl's other arguments: an API address takes the login and asks for the file itself
+fetch_asset() {
+    fa_url=$1
+    shift
+    case "$fa_url" in
+        https://api.github.com/*) gh_curl -H 'Accept: application/octet-stream' "$@" "$fa_url" ;;
+        *) curl "$@" "$fa_url" ;;
+    esac
+}
 command -v tar  >/dev/null 2>&1 || die 'tar is needed to unpack llmash'
 
 TMP=$(mktemp -d)
@@ -152,18 +180,22 @@ step 'Fetching llmash'
 ASSET=llmash-linux-$ARCH.tar.gz
 # the release is kept: its own llama.cpp runtime comes from it further down
 API=${LLMASH_API:-https://api.github.com/repos/$REPO}
-curl -fsSL "$API/releases/latest" -o "$TMP/release.json" 2>/dev/null || : > "$TMP/release.json"
+gh_curl -fsSL "$API/releases/latest" -o "$TMP/release.json" 2>/dev/null || : > "$TMP/release.json"
 # --tag edge: the program from that build (every push to main is one), the runtime still from the release
 PROGRAM_JSON=$TMP/release.json
 if [ -n "$TAG" ]; then
-    curl -fsSL "$API/releases/tags/$TAG" -o "$TMP/tag.json" 2>/dev/null || die "could not read the $TAG build of $REPO"
+    gh_curl -fsSL "$API/releases/tags/$TAG" -o "$TMP/tag.json" 2>/dev/null || die "could not read the $TAG build of $REPO"
     PROGRAM_JSON=$TMP/tag.json
 fi
 if [ "$DOWNLOAD" = 0 ]; then
     say "would install $ASSET into $LIB"
 else
-URL=$(sed -n 's/.*"browser_download_url": *"\([^"]*'"$ASSET"'\)".*/\1/p' "$PROGRAM_JSON" | head -1)
-if [ -z "$URL" ]; then
+if [ -n "$TOKEN" ]; then
+    URL=$(asset_api "$PROGRAM_JSON" "$ASSET")
+else
+    URL=$(sed -n 's/.*"browser_download_url": *"\([^"]*'"$ASSET"'\)".*/\1/p' "$PROGRAM_JSON" | head -1)
+fi
+if [ -z "$URL" ] && [ -z "$TOKEN" ]; then
     # A release may ship the Windows build alone. Sorted by the tag in the
     # download path, because /releases is ordered by when a release was
     # created and these are drafted well before they are published.
@@ -174,9 +206,13 @@ if [ -z "$URL" ]; then
 fi
 [ -n "$URL" ] || die "no release of $REPO has $ASSET"
 
-curl -fsSL --progress-bar "$URL" -o "$TMP/$ASSET" || die 'download failed'
+fetch_asset "$URL" -fsSL --progress-bar -o "$TMP/$ASSET" || die 'download failed'
 $SUDO mkdir -p "$BIN" "$LIB" "$ROOT"
 $SUDO tar -xzf "$TMP/$ASSET" -C "$LIB"
+# a private channel is remembered, so `llmash update` reads the same repo
+if [ -n "$TOKEN" ]; then
+    printf '{"repo": "%s"}\n' "$REPO" | $SUDO tee "$LIB/install.json" >/dev/null
+fi
 $SUDO ln -sf "$LIB/llmash" "$BIN/llmash"
 say "unpacked into $LIB"
 # and the copy those updates put inside the install
@@ -322,6 +358,11 @@ OWN_URL=$(sed -n 's/.*"browser_download_url": *"\([^"]*'"$OWN_ASSET"'\)".*/\1/p'
 # the Linux runtime's own stamp when the release carries one, since the two runtimes need not be the same build
 STAMP_URL=$(sed -n 's/.*"browser_download_url": *"\([^"]*\/RUNTIME-linux\.txt\)".*/\1/p' "$TMP/release.json" 2>/dev/null | head -1)
 [ -n "$STAMP_URL" ] || STAMP_URL=$(sed -n 's/.*"browser_download_url": *"\([^"]*\/RUNTIME\.txt\)".*/\1/p' "$TMP/release.json" 2>/dev/null | head -1)
+if [ -n "$TOKEN" ]; then
+    OWN_URL=$(asset_api "$TMP/release.json" "$OWN_ASSET")
+    STAMP_URL=$(asset_api "$TMP/release.json" RUNTIME-linux.txt)
+    [ -n "$STAMP_URL" ] || STAMP_URL=$(asset_api "$TMP/release.json" RUNTIME.txt)
+fi
 
 # The runtime is llama.cpp, whose licence has to travel with the binaries.
 runtime_notice() {
@@ -388,7 +429,7 @@ swap_runtime() {
 own_runtime() {
     mine=$(sed -n 1p "$LIB/runtime/RUNTIME.txt" 2>/dev/null | tr -d '\r')
     theirs=
-    [ -n "$STAMP_URL" ] && theirs=$(curl -fsSL "$STAMP_URL" 2>/dev/null | sed -n 1p | tr -d '\r')
+    [ -n "$STAMP_URL" ] && theirs=$(fetch_asset "$STAMP_URL" -fsSL 2>/dev/null | sed -n 1p | tr -d '\r')
     if [ -n "$mine" ] && [ "$mine" = "$theirs" ] && "$LIB/runtime/llama-server" --version >/dev/null 2>&1; then
         say "the llmash runtime here is current ($mine)"
         return 0
@@ -398,7 +439,7 @@ own_runtime() {
     $SUDO rm -rf "$new"
     $SUDO mkdir -p "$new"
     # unpacked as it arrives, beside the runtime rather than in a /tmp that may be small
-    if ! curl -fL --progress-bar "$OWN_URL" | $SUDO tar -xzf - -C "$new"; then
+    if ! fetch_asset "$OWN_URL" -fL --progress-bar | $SUDO tar -xzf - -C "$new"; then
         $SUDO rm -rf "$new"
         warn 'its download failed'
         return 1

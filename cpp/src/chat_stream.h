@@ -875,6 +875,43 @@ inline void anthropic_fold_system_messages(json & body) {
     body["messages"] = out;
 }
 
+// A user turn that answers tool calls carries the results and, often, text beside them (Claude Code's
+// <system-reminder>s, or one anthropic_fold_system_messages put there). The runtime's conversion writes a turn's text
+// before its tool results, so the model read the call, then a user message, then the call's answer, and lost the
+// thread across tool steps. Such a turn becomes two: the results, then the rest, in their order. The same request
+// always splits the same way, so the server's prompt cache still matches turn to turn.
+inline void anthropic_tool_results_first(json & body) {
+    if (!body.is_object() || !body.contains("messages") || !body["messages"].is_array()) {
+        return;
+    }
+    json out     = json::array();
+    bool changed = false;
+    for (const auto & m : body["messages"]) {
+        const bool user_blocks = m.is_object() && jstr(m, "role") == "user" && m.contains("content") && m["content"].is_array();
+        if (!user_blocks) {
+            out.push_back(m);
+            continue;
+        }
+        json results = json::array(), rest = json::array();
+        for (const auto & b : m["content"]) {
+            (b.is_object() && jstr(b, "type") == "tool_result" ? results : rest).push_back(b);
+        }
+        if (results.empty() || rest.empty()) {
+            out.push_back(m);
+            continue;
+        }
+        json first       = m;
+        first["content"] = results;
+        json second      = json{{"role", "user"}, {"content", rest}};
+        out.push_back(first);
+        out.push_back(second);
+        changed = true;
+    }
+    if (changed) {
+        body["messages"] = out;
+    }
+}
+
 inline json to_openai_messages(const json & messages) {
     json out = json::array();
     for (const auto & m : messages) {

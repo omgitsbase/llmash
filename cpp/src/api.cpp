@@ -174,12 +174,7 @@ void register_routes(httplib::Server & srv, Config & cfg, Manager & mgr, Registr
     // local.json changed: take the context and cache choices without a restart,
     // and let go of a model named so its next request reloads it
     mount(srv, "/api/config/reload", [&cfg, &mgr](const Request & req, Response & res) {
-        const Config fresh = load_config();
-        cfg.ctx_override   = fresh.ctx_override;
-        cfg.ctx_max        = fresh.ctx_max;
-        cfg.fit            = fresh.fit;
-        cfg.pin            = fresh.pin;
-        cfg.launch_extra   = fresh.launch_extra;
+        take_reloadable(cfg, load_config());
         mgr.set_config(cfg);
         const json body = read_body(req);
         if (const std::string name = body.value("model", ""); !name.empty()) {

@@ -6,6 +6,7 @@
 #include "gguf.h"
 #include "gguf_io.h"
 #include "log.h"
+#include "mlx4.h"
 #include "rco.h"
 
 #ifdef _WIN32
@@ -995,11 +996,11 @@ bool GGUFReader::read_int(uint32_t type, int64_t & out) {
 
 const std::vector<DraftKind> & draft_kinds() {
     static const std::vector<DraftKind> kinds = {
-        // a DSpark drafter is the default where one is published
+        // a DSpark drafter is the default where one is published, then a DFlash tree, then a model's MTP head
         {"mtp", "draft-mtp", 50, {}},
         {"eagle3", "draft-eagle3", 40, {"eagle3", "eagle-3", "eagle_3"}},
         {"dspark", "draft-dspark", 70, {"dspark", "d-spark"}},
-        {"dflash", "draft-dflash", 20, {"dflash", "d-flash"}},
+        {"dflash", "draft-dflash", 60, {"dflash", "d-flash"}},
         {"draft", "draft-simple", 10, {"draft", "speculator", "speculative"}},
     };
     return kinds;
@@ -3413,6 +3414,271 @@ std::string rco_pull(const std::string & repo, double bpw, const std::string & a
     return rco_build(src, bpw, as, cfg, reg, emit);
 }
 
+// ================================================================ MLX4 builds
+
+// The runtime here reads A4T, and every card can run its kernels.
+bool mlx4_runtime(const Config & cfg) {
+    static std::mutex  mu;
+    static std::string seen_bin;
+    static bool        seen = false;
+    std::lock_guard<std::mutex> lk(mu);
+    if (cfg.llama_bin != seen_bin) {
+        seen_bin = cfg.llama_bin;
+        rco::Ggml   g;
+        std::string err;
+        seen = g.load(cfg, err) && g.has_type(static_cast<int>(mlx4::kTypeA4T), "a4t") && gpus_all_ampere();
+    }
+    return seen;
+}
+
+bool mlx4_config(const std::string & repo, json & out, std::string & err) {
+    const HttpResult r = http_request(hf_download_url(repo, "config.json"));
+    if (!r.error.empty() || r.status != 200) {
+        err = repo + "/config.json came back " + (r.error.empty() ? std::to_string(r.status) : r.error);
+        return false;
+    }
+    out = json::parse(r.body, nullptr, false);
+    if (!out.is_object()) {
+        err = repo + "/config.json is not JSON";
+        return false;
+    }
+    return true;
+}
+
+// The model a repo quantizes, by its card, or the repo itself.
+std::string mlx4_base_of(const std::string & repo) {
+    HubModel info;
+    if (hub_info(repo, info)) {
+        static const std::string pre = "base_model:quantized:";
+        for (const std::string & t : info.tags) {
+            if (starts_with(t, pre)) {
+                return t.substr(pre.size());
+            }
+        }
+    }
+    return repo;
+}
+
+// An MLX 4-bit build of the model `repo` holds or quantizes: the most downloaded one whose every layer is 4-bit in
+// groups of 64, the layout A4T takes as it is. Its size is the build's, the embedding expanded to bf16.
+std::vector<QuantInfo> mlx4_builds(const std::string & repo) {
+    std::vector<std::string> models{repo};
+    if (const std::string b = mlx4_base_of(repo); !equal_fold(b, repo)) {
+        models.push_back(b);
+    }
+    for (const std::string & model : models) {
+        json        doc;
+        std::string err;
+        if (!hub_get(std::string(HUB_API) + "/models?filter=" + url_query_escape("base_model:quantized:" + model) +
+                         "&filter=mlx&sort=downloads&direction=-1&limit=30",
+                     doc, err) ||
+            !doc.is_array()) {
+            continue;
+        }
+        for (const auto & m : doc) {
+            const std::string id = j_str(m, "id");
+            if (!contains(lower(id), "4bit") && !contains(lower(id), "4-bit")) {
+                continue;
+            }
+            json c;
+            if (!mlx4_config(id, c, err) || !mlx4::check_config(c).empty()) {
+                continue;
+            }
+            int64_t bytes = 0;
+            for (const HubFile & f : hub_files(id)) {
+                const std::string name = lower(f.path);
+                if (starts_with(name, "model") && ends_with(name, ".safetensors") && name.find('/') == std::string::npos) {
+                    bytes += f.size;
+                }
+            }
+            if (bytes <= 0) {
+                continue;
+            }
+            const json &  t = c.contains("text_config") ? c["text_config"] : c;
+            const int64_t v = t.value("vocab_size", 0), h = t.value("hidden_size", 0);
+            return {QuantInfo{"MLX4", bytes + v * h * 2 - v * h / 2 - v * h / 16, 1, bytes, id}};
+        }
+    }
+    return {};
+}
+
+// The build of `repo` (an MLX 4-bit build, or a model one is found for), its metadata from a GGUF of the same model
+// in `gguf_repo`. The finished file's path, or "".
+std::string mlx4_pull(const std::string & repo, const std::string & gguf_repo, const std::vector<HfFile> & gguf_files,
+                      const Config & cfg, const Emit & emit) {
+    std::string mlx = repo, err;
+    json        config;
+    if (!mlx4_config(repo, config, err) || !mlx4::check_config(config).empty()) {
+        emit(json{{"status", "looking for an MLX 4-bit build of " + repo}});
+        const std::vector<QuantInfo> found = mlx4_builds(repo);
+        if (found.empty()) {
+            emit(error_obj("no MLX 4-bit build of " + repo + " on the hub repacks: it wants every layer 4-bit in "
+                           "groups of 64"));
+            return "";
+        }
+        mlx = found.front().repo;
+        if (!mlx4_config(mlx, config, err)) {
+            emit(error_obj(err));
+            return "";
+        }
+    }
+    std::vector<HfFile> ref_files = pick_rco_source(gguf_files, rco::DEFAULT_BPW);
+    if (ref_files.empty()) {
+        ref_files = pick_gguf(gguf_files, "Q8_0");
+    }
+    if (ref_files.empty()) {
+        emit(error_obj(gguf_repo + " holds no GGUF to take the metadata from"));
+        return "";
+    }
+
+    mlx4::Source src;
+    src.config = config;
+    std::vector<std::string> shards;
+    if (const HttpResult r = http_request(hf_download_url(mlx, "model.safetensors.index.json")); r.status == 200) {
+        const json idx = json::parse(r.body, nullptr, false);
+        std::set<std::string> names;
+        if (idx.is_object() && idx.contains("weight_map") && idx["weight_map"].is_object()) {
+            for (const auto & e : idx["weight_map"].items()) {
+                if (e.value().is_string()) {
+                    names.insert(e.value().get<std::string>());
+                }
+            }
+        }
+        shards.assign(names.begin(), names.end());
+    } else {
+        shards = {"model.safetensors"};
+    }
+    std::vector<std::string> shard_urls;
+    int64_t                  mlx_bytes = 0;
+    for (size_t i = 0; i < shards.size(); i++) {
+        const std::string url = hf_download_url(mlx, shards[i]);
+        std::string       head;
+        if (!read_head(url, 8, head, err)) {
+            emit(error_obj("could not read " + shards[i] + ": " + err));
+            return "";
+        }
+        const int64_t n = mlx4::st_header_bytes(head);
+        if (n < 0 || !read_head(url, 8 + n, head, err) || !mlx4::st_parse(head, static_cast<int>(i), src.tensors, err)) {
+            emit(error_obj(shards[i] + ": " + (err.empty() ? std::string("not a safetensors file") : err)));
+            return "";
+        }
+        shard_urls.push_back(url);
+    }
+    for (const auto & e : src.tensors) {
+        mlx_bytes += e.second.bytes;
+    }
+
+    std::vector<std::string> ref_urls;
+    for (size_t i = 0; i < ref_files.size(); i++) {
+        ref_urls.push_back(hf_download_url(gguf_repo, ref_files[i].name));
+        std::string head;
+        if (!read_head(ref_urls.back(), 48ll << 20, head, err)) {
+            emit(error_obj("could not read " + base_name(ref_files[i].name) + ": " + err));
+            return "";
+        }
+        if (i == 0) {
+            src.ref = ggufio::layout_from(head);
+        } else {
+            ggufio::append_part(src.ref, head);
+        }
+        if (!src.ref.error.empty()) {
+            emit(error_obj(base_name(ref_files[i].name) + ": " + src.ref.error));
+            return "";
+        }
+    }
+
+    // named for the model, as the GGUF builds of it are
+    std::string model = mlx4_base_of(mlx);
+    model             = model.substr(model.find('/') + 1);
+    if (equal_fold(model, mlx.substr(mlx.find('/') + 1))) {
+        for (const char * drop : {"-MLX-4bit", "-mlx-4bit", "-4bit", "-4Bit", "-MLX", "-mlx"}) {
+            if (const size_t at = model.find(drop); at != std::string::npos) {
+                model.erase(at, std::strlen(drop));
+            }
+        }
+    }
+    src.name = model + " MLX4";
+    {
+        ggufio::Layout          probe;
+        std::vector<mlx4::Job> jobs;
+        if (const std::string why = mlx4::plan(src, probe, jobs); !why.empty()) {
+            emit(error_obj(mlx + " does not repack: " + why));
+            return "";
+        }
+    }
+
+    const std::string dest_dir = loose_dir(cfg);
+    std::error_code   ec;
+    fs::create_directories(dest_dir, ec);
+    const std::string dest = (fs::path(dest_dir) / (model + "-MLX4.gguf")).string();
+    if (fs::is_regular_file(dest, ec)) {
+        emit(json{{"status", "already have " + base_name(dest)}});
+        return dest;
+    }
+    const std::string tmp = dest + ".part";
+
+    emit(json{{"status", ""}});
+    emit(json{{"status", "  " + pad_right("source", 12) + mlx + "  " + human_bytes(mlx_bytes) +
+                             (shards.size() > 1 ? ", " + std::to_string(shards.size()) + " shards" : "")}});
+    emit(json{{"status", "  " + pad_right("metadata", 12) + gguf_repo + "/" + base_name(ref_files.front().name)}});
+
+    rco::Ggml   ggml;
+    std::string gerr;
+    if (!ggml.load(cfg, gerr)) {
+        emit(error_obj("the build is checked against the GGUF with ggml, which did not load: " + gerr));
+        return "";
+    }
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        emit(error_obj("could not create " + tmp));
+        return "";
+    }
+    const auto        t0    = std::chrono::steady_clock::now();
+    const std::string label = base_name(dest);
+    const auto read = [&](int which, int64_t from, int64_t bytes, char * into, std::string & e) {
+        const std::string & url = which >= 0 ? shard_urls[static_cast<size_t>(which)]
+                                             : ref_urls[static_cast<size_t>(-1 - which)];
+        return fetch_span(url, from, bytes, into, nullptr, e, piece_bytes());
+    };
+    const auto write = [&](int, const char * p, int64_t n, std::string & e) {
+        out.write(p, static_cast<std::streamsize>(n));
+        if (!out) {
+            e = "could not write " + tmp;
+            return false;
+        }
+        return true;
+    };
+    const auto progress = [&](int64_t done, int64_t total) {
+        emit(json{{"status", "repacking"}, {"digest", "build"}, {"label", label}, {"total", total}, {"completed", done}});
+    };
+    std::string berr;
+    const bool  ok = mlx4::build(src, read, write, progress, &ggml, berr);
+    out.close();
+    if (!ok) {
+        fs::remove(tmp, ec);
+        emit(error_obj(berr));
+        return "";
+    }
+    for (int attempt = 0; attempt < 20; attempt++) {
+        ec.clear();
+        fs::rename(tmp, dest, ec);
+        if (!ec) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    if (ec) {
+        emit(error_obj("built " + base_name(tmp) + " but could not rename it: " + ec.message()));
+        return "";
+    }
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    emit(json{{"status", ""}});
+    emit(json{{"status", "  " + pad_right("built", 12) + dest}});
+    emit(json{{"status", "  " + pad_right("", 12) + human_bytes(static_cast<int64_t>(fs::file_size(dest, ec))) +
+                             " in " + mmss(sec) + ", the MLX build's weights as they are"}});
+    return dest;
+}
+
 std::string hf_pull(const std::string & repo, const std::string & quant, const std::string & as, const Config & cfg,
                     Registry & reg, const Emit & emit) {
     if (const double bpw = rco_bpw_of_quant(quant); bpw > 0) {
@@ -3555,37 +3821,65 @@ bool finish_hf(const std::string & repo, const std::string & from, const std::st
             return false;
         }
     }
-    if (!mtp.empty()) {
-        const std::string stem = strip_shard(stem_of(first));
-        const std::string dest = (fs::path(first).parent_path() / (stem + ".mtp.gguf")).string();
-        if (!fs::is_regular_file(dest, ec)) {
-            const std::string url   = std::string(HF_BASE) + "/" + repo + "/resolve/main/" + mtp;
-            const HttpResult  head  = http_request(url, "HEAD");
-            const int64_t     total = head.content_length > 0 ? head.content_length : 0;
-            if (total == 0) {
-                emit(error_obj("could not determine the size of " + mtp));
-                return false;
-            }
-            const std::string tmp = dest + ".part";
+    // a file of the repo saved beside the build as its sidecar <stem><suffix>; empty, or what went wrong
+    const auto fetch_sidecar = [&](const std::string & file, const char * suffix) -> std::string {
+        const std::string dest = (fs::path(first).parent_path() / (strip_shard(stem_of(first)) + suffix)).string();
+        if (fs::is_regular_file(dest, ec)) {
+            return "";
+        }
+        const std::string url   = std::string(HF_BASE) + "/" + repo + "/resolve/main/" + file;
+        const HttpResult  head  = http_request(url, "HEAD");
+        const int64_t     total = head.content_length > 0 ? head.content_length : 0;
+        if (total == 0) {
+            return "could not determine the size of " + file;
+        }
+        const std::string tmp = dest + ".part";
+        fs::remove(tmp, ec);
+        fs::remove(tmp + ".idx", ec);
+        std::string derr;
+        const bool  ok = fetch_blocks(url, tmp, total,
+                                      [&](int64_t n) {
+                                         emit(json{{"status", "pulling " + file},
+                                                   {"digest", file},
+                                                   {"total", total},
+                                                   {"completed", n}});
+                                     },
+                                      derr);
+        fs::remove(tmp + ".idx", ec);
+        if (!ok) {
             fs::remove(tmp, ec);
-            fs::remove(tmp + ".idx", ec);
-            std::string derr;
-            const bool  ok = fetch_blocks(url, tmp, total,
-                                          [&](int64_t n) {
-                                             emit(json{{"status", "pulling " + mtp},
-                                                       {"digest", mtp},
-                                                       {"total", total},
-                                                       {"completed", n}});
-                                         },
-                                          derr);
-            fs::remove(tmp + ".idx", ec);
-            if (!ok) {
-                fs::remove(tmp, ec);
-                emit(error_obj(mtp + ": " + derr));
-                return false;
+            return file + ": " + derr;
+        }
+        fs::rename(tmp, dest, ec);
+        emit(json{{"status", "pulling " + file}, {"digest", file}, {"total", total}, {"completed", total}});
+        return "";
+    };
+    if (!mtp.empty()) {
+        if (const std::string err = fetch_sidecar(mtp, ".mtp.gguf"); !err.empty()) {
+            emit(error_obj(err));
+            return false;
+        }
+    }
+    // A DSpark drafter published in the build's own repo comes with it: it is the default drafter, and a search by
+    // the model's name does not find it there. With several, the one naming this build. LLMASH_PULL_DSPARK=0 skips it.
+    if (env_int("LLMASH_PULL_DSPARK", 1) != 0) {
+        std::string               lerr;
+        const std::vector<HfFile> listing = hf_files(repo, &lerr, nullptr);
+        const std::string         stem    = lower(strip_shard(stem_of(first)));
+        std::string               pick;
+        for (const HfFile & f : listing) {
+            const DraftKind * k = kind_of(f.name);
+            if (k == nullptr || k->name != "dspark" || !ends_with(lower(f.name), ".gguf")) {
+                continue;
             }
-            fs::rename(tmp, dest, ec);
-            emit(json{{"status", "pulling " + mtp}, {"digest", mtp}, {"total", total}, {"completed", total}});
+            if (pick.empty() || contains(lower(f.name), stem)) {
+                pick = f.name;
+            }
+        }
+        if (!pick.empty()) {
+            if (const std::string err = fetch_sidecar(pick, ".dspark.gguf"); !err.empty()) {
+                emit(json{{"status", "the DSpark drafter was not fetched (" + err + "); llmash pulldraft tries again"}});
+            }
         }
     }
     // What the hub says the model is for: a classifier gets the pieces that read its answers.
@@ -4138,6 +4432,35 @@ void run_pull(const json & body, const Config & cfg, Registry & reg, const Emit 
         if (!quant.empty()) {
             q = quant;
         }
+        // an MLX 4-bit build repacked for the A4T kernels, its metadata from a GGUF of the same model
+        if (equal_fold(q, "MLX4")) {
+            if (!mlx4_runtime(cfg)) {
+                emit(error_obj("an MLX4 build runs on the A4T kernels, which this runtime lacks or no card here runs "
+                               "(they want NVIDIA from Ampere on)"));
+                return;
+            }
+            std::vector<HfFile>   files;
+            std::set<std::string> others;
+            std::string           rerr;
+            emit(json{{"status", "looking up " + repo + " on Hugging Face"}});
+            const std::string used = resolve_gguf_repo(repo, "", 0, files, others, rerr);
+            if (used.empty()) {
+                emit(error_obj(rerr.empty() ? "no GGUF of " + repo + " on the hub to take the metadata from" : rerr));
+                return;
+            }
+            const std::string first = mlx4_pull(repo, used, files, cfg, emit);
+            if (!first.empty()) {
+                if (!as.empty()) {
+                    RegistryManifest m;
+                    std::string      err;
+                    if (fetch_manifest(as, m, err)) {
+                        remove_manifest_model(cfg, reg, m.manifest_path(cfg));
+                    }
+                }
+                finish_hf(used, repo, first, as, mtp, cfg, reg, emit);
+            }
+            return;
+        }
         // A published GSQ-RCO build of this model is listed by the picker under
         // this repo's name. --quant has to reach it the same way choosing the
         // row does, or it lands on a mirror that has no such build.
@@ -4408,6 +4731,15 @@ void handle_quants(const httplib::Request & req, httplib::Response & res, Config
             const std::string      model = out.value("from", "").empty() ? out.value("repo", "") : out.value("from", "");
             std::vector<QuantInfo> found = fp4_builds(model, upper(want));
             for (const QuantInfo & q : found) {
+                out["quants"].push_back(
+                    json{{"name", q.name}, {"size", q.size}, {"files", q.files}, {"fetch", q.fetch}, {"repo", q.repo}});
+            }
+        }
+        // on a runtime with the A4T kernels an MLX 4-bit build of the model comes first, the same weights as the
+        // MLX build repacked here
+        if (mlx4_runtime(cfg)) {
+            const std::string model = out.value("from", "").empty() ? out.value("repo", "") : out.value("from", "");
+            for (const QuantInfo & q : mlx4_builds(model)) {
                 out["quants"].push_back(
                     json{{"name", q.name}, {"size", q.size}, {"files", q.files}, {"fetch", q.fetch}, {"repo", q.repo}});
             }

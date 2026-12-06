@@ -122,6 +122,13 @@ const char * installer_name() {
 // Runs the installer that ships beside the program, on our console, and
 // waits for it. The installer fetches the release itself.
 int run_installer(const std::string & script, const std::string & root, const std::string & tag) {
+    // the installer reads the same repo this install came from (a private channel), not the public one by default
+    const std::string slug = clidoc::repo_slug();
+#ifdef _WIN32
+    SetEnvironmentVariableW(L"LLMASH_REPO", widen(slug).c_str());
+#else
+    setenv("LLMASH_REPO", slug.c_str(), 1);
+#endif
 #ifdef _WIN32
     std::wstring cmd = L"powershell -NoProfile -ExecutionPolicy RemoteSigned -File \"" + widen(script) +
                        L"\" -Dir \"" + widen(root) + L"\"";
@@ -220,6 +227,18 @@ std::string fetch_installer(const clidoc::Release & rel, std::string & err) {
     }
     std::error_code ec;
     const fs::path  dest = fs::temp_directory_path(ec) / (std::string("llmash-") + installer_name());
+    if (url.rfind("https://api.github.com/", 0) == 0) {
+        // a private channel's installer: by its API address with the login
+        const clidoc::AssetReply r = clidoc::release_asset_get(url, clidoc::repo_slug(), 60);
+        if (r.status != 200 || r.body.empty()) {
+            err = "could not fetch " + std::string(installer_name()) + " (GitHub answered " + std::to_string(r.status) + ")";
+            return "";
+        }
+        std::ofstream o(dest, std::ios::binary);
+        o.write(r.body.data(), static_cast<std::streamsize>(r.body.size()));
+        o.close();
+        return o ? dest.string() : "";
+    }
     if (!fetch_blob(url, dest.string(), 0, [](int64_t) {}, err)) {
         return "";
     }
@@ -251,7 +270,7 @@ bool runtime_behind(const Config & cfg, const clidoc::Release & rel) {
     for (const char * name : names) {
         for (const auto & a : rel.assets) {
             if (a.first == name) {
-                const HttpReply r = http_get(a.second, {"User-Agent: llmash"}, 15);
+                const clidoc::AssetReply r = clidoc::release_asset_get(a.second, clidoc::repo_slug(), 15);
                 return r.status == 200 && !trim(r.body).empty() && trim(r.body) != mine;
             }
         }

@@ -120,6 +120,7 @@ bool Ggml::load(const Config & cfg, std::string & err) {
     row_    = symbol(lib_, "ggml_row_size");
     blck_   = symbol(lib_, "ggml_blck_size");
     tsize_  = symbol(lib_, "ggml_type_size");
+    tname_  = symbol(lib_, "ggml_type_name");
     if (traits_ == nullptr || quant_ == nullptr || row_ == nullptr || blck_ == nullptr || tsize_ == nullptr) {
         err = "this runtime's ggml does not export the quantizer";
         close_lib(lib_);
@@ -172,6 +173,15 @@ size_t  Ggml::row_size(int type, int64_t n) const { return reinterpret_cast<row_
 const char * Ggml::name(int type) const {
     const Traits * t = reinterpret_cast<traits_fn>(traits_)(type);
     return t != nullptr && t->type_name != nullptr ? t->type_name : "?";
+}
+
+bool Ggml::has_type(int type, const char * want) const {
+    if (tname_ == nullptr) {
+        return false;
+    }
+    // ggml_type_name answers "NONE" past the count, where the traits lookup asserts
+    const char * n = reinterpret_cast<const char * (*)(int)>(tname_)(type);
+    return n != nullptr && std::strcmp(n, want) == 0;
 }
 
 bool Ggml::quantized(int type) const {
